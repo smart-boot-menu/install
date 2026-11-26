@@ -8,7 +8,7 @@ Cross-platform Rust CLI (`sbm-install`) for installing, updating, and uninstalli
 
 - Create deterministic, dual-arch (`x86_64` + `aarch64`) bootable SBM removable USB/disk images for QEMU testing and physical laptops.
 - Install, A/B update (TUF-verified via `tough`), and cleanly uninstall SBM on UEFI systems while preserving existing OS bootloaders.
-- Enforce mandatory pre-flight safety gates: Windows BitLocker detection + Recovery Key backup warning before `BootOrder` edits; Apple Silicon delegation to `sbm-as`.
+- Enforce mandatory pre-flight safety gates: Windows BitLocker detection + Recovery Key backup warning before `BootOrder` edits; Apple Silicon delegation to `sbm-as`. The Apple workflow, which is not executed from this repo, is [docs/apple-silicon.md](docs/apple-silicon.md).
 
 ## Canonical Documentation & Contracts
 
