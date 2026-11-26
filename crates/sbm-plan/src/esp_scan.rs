@@ -17,7 +17,7 @@ use sbm_media::pe;
 use crate::receipt::{InstallReceipt, RECEIPT_PATH, RECEIPT_SCHEMA};
 
 /// Binaries larger than this are listed but not parsed.
-const PE_PARSE_LIMIT: u64 = 64 * 1024 * 1024;
+const PE_PARSE_LIMIT: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

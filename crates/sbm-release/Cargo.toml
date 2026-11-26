@@ -1,0 +1,32 @@
+[package]
+name = "sbm-release"
+description = "Development-signed TUF release manifests, compatibility checks, and A/B recovery slot update/rollback prototype"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+aws-lc-rs.workspace = true
+fatfs.workspace = true
+hex.workspace = true
+jiff.workspace = true
+sbm-exec.workspace = true
+sbm-media.workspace = true
+sbm-plan.workspace = true
+sbm-protocol.workspace = true
+sbm-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tough.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -18,6 +18,7 @@ hex.workspace = true
 sbm-exec.workspace = true
 sbm-media.workspace = true
 sbm-plan.workspace = true
+sbm-release.workspace = true
 sbm-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
