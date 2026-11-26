@@ -20,7 +20,7 @@ pub const MIN_ESP_BYTES: u64 = 512 * MIB;
 pub const MIN_FREE_BYTES: u64 = 64 * MIB;
 
 #[derive(Debug)]
-struct FixedTime {
+pub struct FixedTime {
     when: fatfs::DateTime,
 }
 
@@ -72,7 +72,9 @@ pub fn fat_datetime(unix: i64) -> fatfs::DateTime {
     }
 }
 
-fn time_provider(unix: i64) -> &'static FixedTime {
+/// A FAT time provider pinned to `unix` (normally SOURCE_DATE_EPOCH), so
+/// timestamps never depend on the wall clock.
+pub fn time_provider(unix: i64) -> &'static FixedTime {
     // fatfs 0.3 requires a 'static provider. One small allocation per
     // filesystem build is leaked deliberately.
     Box::leak(Box::new(FixedTime {
@@ -80,7 +82,7 @@ fn time_provider(unix: i64) -> &'static FixedTime {
     }))
 }
 
-fn fat_err(what: &str, reason: impl std::fmt::Display) -> MediaError {
+pub fn fat_err(what: &str, reason: impl std::fmt::Display) -> MediaError {
     MediaError::Fat {
         what: what.into(),
         reason: reason.to_string(),
@@ -185,6 +187,34 @@ pub fn build(
     unix_time: i64,
     contents: &EspContents,
 ) -> Result<EspReport> {
+    format_with(
+        image,
+        offset,
+        len,
+        FatType::Fat32,
+        CLUSTER,
+        volume_id,
+        label,
+        unix_time,
+        contents,
+    )
+}
+
+/// Format with an explicit FAT type and cluster size. The packer always
+/// uses [`build`]; smaller FAT16 volumes exist only to model other systems'
+/// ESPs in tests.
+#[allow(clippy::too_many_arguments)]
+pub fn format_with(
+    image: &File,
+    offset: u64,
+    len: u64,
+    fat_type: FatType,
+    cluster: u32,
+    volume_id: u32,
+    label: &str,
+    unix_time: i64,
+    contents: &EspContents,
+) -> Result<EspReport> {
     let what = "ESP";
     let mut label_bytes = [b' '; 11];
     for (i, b) in label.bytes().take(11).enumerate() {
@@ -194,8 +224,8 @@ pub fn build(
     fatfs::format_volume(
         slice,
         FormatVolumeOptions::new()
-            .fat_type(FatType::Fat32)
-            .bytes_per_cluster(CLUSTER)
+            .fat_type(fat_type)
+            .bytes_per_cluster(cluster)
             .bytes_per_sector(512)
             .fats(2)
             .volume_id(volume_id)

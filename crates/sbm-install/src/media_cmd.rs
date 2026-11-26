@@ -24,6 +24,12 @@ pub enum MediaCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Print one file from the first EFI System Partition (read-only).
+    Cat {
+        image: PathBuf,
+        /// Path inside the ESP, e.g. EFI/sbm/recovery/manifest.json.
+        path: String,
+    },
     /// Validate one native SBM Core disk image without a lock.
     CheckCore {
         #[arg(long)]
@@ -106,6 +112,7 @@ pub fn run(cmd: MediaCmd) -> Result<()> {
         MediaCmd::Build(args) => build(args),
         MediaCmd::Verify(args) => verify_cmd(args),
         MediaCmd::Inspect { image, json } => inspect(&image, json),
+        MediaCmd::Cat { image, path } => cat(&image, &path),
         MediaCmd::CheckCore {
             arch,
             image,
@@ -303,6 +310,29 @@ fn inspect(image: &Path, json: bool) -> Result<()> {
             println!("       note: {note}");
         }
     }
+    Ok(())
+}
+
+fn cat(image: &Path, path: &str) -> Result<()> {
+    use std::io::Write;
+    let input = open_regular_input(image)?;
+    let table = sbm_media::gpt::read_gpt(&input.file, input.size, "image")?;
+    let esp = table
+        .by_type(sbm_media::gpt::types::esp())
+        .into_iter()
+        .next()
+        .context("image has no EFI System Partition")?
+        .clone();
+    let bytes = sbm_media::esp::read_file(
+        &input.file,
+        esp.offset(),
+        esp.size(),
+        path,
+        16 * 1024 * 1024,
+        "image ESP",
+    )?
+    .with_context(|| format!("{path} is not on the ESP"))?;
+    std::io::stdout().write_all(&bytes)?;
     Ok(())
 }
 

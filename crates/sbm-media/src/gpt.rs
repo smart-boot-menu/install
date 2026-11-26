@@ -308,6 +308,33 @@ impl Gpt {
         self.problems.is_empty()
     }
 
+    /// Unallocated extents inside the usable range, in LBA order.
+    pub fn free_extents(&self) -> Vec<(u64, u64)> {
+        let mut used: Vec<(u64, u64)> = self
+            .partitions
+            .iter()
+            .map(|p| (p.first_lba, p.last_lba))
+            .collect();
+        used.sort_unstable();
+        let mut free = Vec::new();
+        let mut next = self.first_usable_lba;
+        for (first, last) in used {
+            if first > next {
+                free.push((next, first - 1));
+            }
+            next = next.max(last.saturating_add(1));
+        }
+        if next <= self.last_usable_lba {
+            free.push((next, self.last_usable_lba));
+        }
+        free
+    }
+
+    /// The lowest unused entry number.
+    pub fn next_free_number(&self) -> Option<u32> {
+        (1..=self.entry_count).find(|n| !self.partitions.iter().any(|p| p.number == *n))
+    }
+
     /// Canonical digest of the table contents, used as the optimistic
     /// concurrency lock (`expected_partition_table_sha256`) in plans.
     pub fn table_sha256(&self) -> String {
@@ -698,6 +725,98 @@ fn header_bytes(
     h
 }
 
+/// Replace the partition entries of an existing, clean 512-byte-sector GPT
+/// in place. The MBR, both headers' geometry (usable range, entry array
+/// location, disk GUID, reserved bytes) and every byte outside the two entry
+/// arrays and two headers are preserved. The backup copy is written first,
+/// then the primary, so an interruption leaves at least one consistent copy
+/// describing either the old or the new table.
+pub fn rewrite_entries(
+    file: &File,
+    size: u64,
+    partitions: &[GptPartition],
+    what: &str,
+) -> Result<()> {
+    let err = |reason: String| MediaError::Gpt {
+        what: what.to_string(),
+        reason,
+    };
+    let current = read_gpt_strict(file, size, what)?;
+    let primary_raw =
+        read_vec_at(file, SECTOR, SECTOR as usize).map_err(|e| MediaError::io(what, e))?;
+    let primary = parse_header(&primary_raw).map_err(&err)?;
+    let backup_raw = read_vec_at(file, primary.alternate_lba * SECTOR, SECTOR as usize)
+        .map_err(|e| MediaError::io(what, e))?;
+    let backup = parse_header(&backup_raw).map_err(&err)?;
+    if primary.entry_count != ENTRY_COUNT || backup.entry_count != ENTRY_COUNT {
+        return Err(err(format!(
+            "entry arrays with {} slots are not supported for in-place edits",
+            primary.entry_count
+        )));
+    }
+    check_partitions(
+        primary.first_usable,
+        primary.last_usable,
+        current.disk_guid,
+        partitions,
+    )
+    .map_err(&err)?;
+    let entries = entry_bytes(partitions).map_err(&err)?;
+    let crc = crc32fast::hash(&entries);
+    let patch = |mut header: Vec<u8>| {
+        header[88..92].copy_from_slice(&crc.to_le_bytes());
+        header[16..20].fill(0);
+        let size = le32(&header, 12) as usize;
+        let header_crc = crc32fast::hash(&header[..size]);
+        header[16..20].copy_from_slice(&header_crc.to_le_bytes());
+        header
+    };
+    let io = |e| MediaError::io(what, e);
+    write_at(file, backup.entries_lba * SECTOR, &entries).map_err(io)?;
+    write_at(file, primary.alternate_lba * SECTOR, &patch(backup_raw)).map_err(io)?;
+    file.sync_data().map_err(io)?;
+    write_at(file, primary.entries_lba * SECTOR, &entries).map_err(io)?;
+    write_at(file, SECTOR, &patch(primary_raw)).map_err(io)?;
+    file.sync_data().map_err(io)?;
+    Ok(())
+}
+
+/// Range, overlap and GUID-uniqueness checks shared by every table writer.
+fn check_partitions(
+    first_usable: u64,
+    last_usable: u64,
+    disk_guid: Guid,
+    partitions: &[GptPartition],
+) -> std::result::Result<(), String> {
+    let mut guids = std::collections::BTreeSet::new();
+    guids.insert(disk_guid);
+    for p in partitions {
+        if p.first_lba < first_usable || p.last_lba > last_usable || p.last_lba < p.first_lba {
+            return Err(format!("partition {} outside usable area", p.number));
+        }
+        if p.type_guid.is_zero() || p.unique_guid.is_zero() {
+            return Err(format!("partition {} has a zero GUID", p.number));
+        }
+        if !guids.insert(p.unique_guid) {
+            return Err(format!(
+                "partition {} reuses GUID {}",
+                p.number, p.unique_guid
+            ));
+        }
+    }
+    let mut sorted: Vec<&GptPartition> = partitions.iter().collect();
+    sorted.sort_by_key(|p| p.first_lba);
+    for pair in sorted.windows(2) {
+        if pair[1].first_lba <= pair[0].last_lba {
+            return Err(format!(
+                "partitions {} and {} overlap",
+                pair[0].number, pair[1].number
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The usable LBA range for a disk of `total_sectors` 512-byte sectors.
 pub fn usable_range(total_sectors: u64) -> (u64, u64) {
     (2 + ENTRY_SECTORS, total_sectors - 2 - ENTRY_SECTORS)
@@ -716,35 +835,7 @@ pub fn write_gpt(
         return Err(layout("disk too small for a GPT".into()));
     }
     let (first_usable, last_usable) = usable_range(total_sectors);
-    let mut guids = std::collections::BTreeSet::new();
-    guids.insert(disk_guid);
-    for p in partitions {
-        if p.first_lba < first_usable || p.last_lba > last_usable || p.last_lba < p.first_lba {
-            return Err(layout(format!(
-                "partition {} outside usable area",
-                p.number
-            )));
-        }
-        if p.type_guid.is_zero() || p.unique_guid.is_zero() {
-            return Err(layout(format!("partition {} has a zero GUID", p.number)));
-        }
-        if !guids.insert(p.unique_guid) {
-            return Err(layout(format!(
-                "partition {} reuses GUID {}",
-                p.number, p.unique_guid
-            )));
-        }
-    }
-    let mut sorted: Vec<&GptPartition> = partitions.iter().collect();
-    sorted.sort_by_key(|p| p.first_lba);
-    for pair in sorted.windows(2) {
-        if pair[1].first_lba <= pair[0].last_lba {
-            return Err(layout(format!(
-                "partitions {} and {} overlap",
-                pair[0].number, pair[1].number
-            )));
-        }
-    }
+    check_partitions(first_usable, last_usable, disk_guid, partitions).map_err(layout)?;
     let entries = entry_bytes(partitions).map_err(layout)?;
     let entries_crc = crc32fast::hash(&entries);
     let last_lba = total_sectors - 1;
@@ -844,6 +935,41 @@ mod tests {
         assert_eq!(gpt.partitions, parts);
         assert!(gpt.primary_valid && gpt.backup_valid);
         assert_eq!(gpt.mbr, MbrKind::Protective);
+    }
+
+    #[test]
+    fn in_place_rewrite_preserves_mbr_and_geometry() {
+        let file = crate::scratch::file();
+        let sectors = 8 * 2048;
+        file.set_len(sectors * SECTOR).expect("len");
+        let parts = vec![part(1, 2048, 4095, "one")];
+        write_gpt(&file, sectors, Guid::derive("disk", &[]), &parts).expect("write");
+        // Boot code and a disk signature that a generic writer would drop.
+        write_at(&file, 0, b"BOOTCODE").expect("poke");
+        write_at(&file, 440, &[1, 2, 3, 4]).expect("poke");
+        let before = read_vec_at(&file, 0, 512).expect("mbr");
+        let gpt = read_gpt_strict(&file, sectors * SECTOR, "t").expect("read");
+        assert_eq!(gpt.free_extents(), vec![(34, 2047), (4096, sectors - 34)]);
+        assert_eq!(gpt.next_free_number(), Some(2));
+
+        let mut more = parts.clone();
+        more.push(part(2, 4096, 6143, "two"));
+        rewrite_entries(&file, sectors * SECTOR, &more, "t").expect("rewrite");
+        assert_eq!(read_vec_at(&file, 0, 512).expect("mbr"), before);
+        let after = read_gpt_strict(&file, sectors * SECTOR, "t").expect("read");
+        assert_eq!(after.partitions, more);
+        assert_eq!(after.disk_guid, gpt.disk_guid);
+        assert_eq!(after.first_usable_lba, gpt.first_usable_lba);
+
+        let mut overlapping = more.clone();
+        overlapping.push(part(3, 6000, 7000, "bad"));
+        assert!(rewrite_entries(&file, sectors * SECTOR, &overlapping, "t").is_err());
+        assert_eq!(
+            read_gpt_strict(&file, sectors * SECTOR, "t")
+                .expect("read")
+                .partitions,
+            more
+        );
     }
 
     #[test]

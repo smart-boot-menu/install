@@ -2,6 +2,8 @@
 resolver = "3"
 members = [
     "crates/sbm-media",
+    "crates/sbm-plan",
+    "crates/sbm-exec",
     "crates/sbm-install",
 ]
 
@@ -32,6 +34,8 @@ toml = "0.8"
 zstd = { version = "0.14", default-features = false }
 
 sbm-media = { path = "crates/sbm-media" }
+sbm-plan = { path = "crates/sbm-plan" }
+sbm-exec = { path = "crates/sbm-exec" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -1,0 +1,24 @@
+[package]
+name = "sbm-plan"
+description = "Read-only disk discovery, ESP inspection and install planning for disk image files"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+hex.workspace = true
+sbm-media.workspace = true
+sbm-protocol.workspace = true
+sbm-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+fatfs.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

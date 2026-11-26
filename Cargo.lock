@@ -377,13 +377,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "sbm-exec"
+version = "0.0.1"
+dependencies = [
+ "fatfs",
+ "hex",
+ "sbm-media",
+ "sbm-plan",
+ "sbm-types",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "sbm-install"
 version = "0.0.1"
 dependencies = [
  "anyhow",
  "clap",
+ "fatfs",
  "hex",
+ "sbm-exec",
  "sbm-media",
+ "sbm-plan",
  "sbm-types",
  "serde",
  "serde_json",
@@ -407,6 +426,21 @@ dependencies = [
  "thiserror",
  "toml",
  "zstd",
+]
+
+[[package]]
+name = "sbm-plan"
+version = "0.0.1"
+dependencies = [
+ "fatfs",
+ "hex",
+ "sbm-media",
+ "sbm-protocol",
+ "sbm-types",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
 ]
 
 [[package]]
