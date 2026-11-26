@@ -8,3 +8,6 @@
 *.swo
 .vscode/
 .idea/
+
+# Local scratch: images, fixtures, lab runs and reports. Never committed.
+/build
