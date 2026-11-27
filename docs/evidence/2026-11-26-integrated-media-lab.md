@@ -92,3 +92,14 @@ Captured screenshots:
   - `sbm-release/tests/release_ab.rs` (2 tests): development TUF publish/verify, key-scope refusal, target tamper detection, anti-rollback floor, Spec 07 compatibility checks, full install (`slot-a`) -> A/B update (`slot-b`) -> rollback (`slot-a`, marking `slot-b` unhealthy, refusing unhealthy rollback) -> full multi-slot uninstall restoring original GPT `table_sha256`.
 - **CLI smoke test on real `0.0.1` `release-manifest.json`:** `sbm-install release dev-publish` signed `release-manifest.json` + `.sha256`; `release verify` refused without `--allow-dev-keys` and passed for both `x86_64` and `aarch64` with `--allow-dev-keys`.
 - **Read-only inspection on cloned `sbm-lab/var/fixtures/*.raw`:** `disk inspect` and `plan install` verified across cloned fixtures with before/after SHA-256 identical.
+
+## 5. Addendum — Clean Graphical Recovery Candidate (`sbm-core` `5031613`)
+
+`media/0.0.1.lock.toml` was updated to pin clean committed `sbm-core` `50316131251bf10fda467fddccc70931978bdc21` (`sbm-common` `b3c77141504be71bfad6602d8df628f84f704c7b`, `sbm-uefi` `653012f4b3bf0351b23aede6001ca4ca1879a0af`), resolving the `sbm-session` failure noted in Section 3.C.
+
+- **Reproducibility (`./scripts/check-reproducible.sh media/0.0.1.lock.toml`):** Byte-identical across two independent builds for all 6 emitted files:
+  - `sbm-0.0.1-uefi-dualarch.raw` (2,216,689,664 B): `7be07b851f1e61be2544027c1caaf28febcc385bf01d8978b12738bef3be64a9`
+  - `sbm-0.0.1-uefi-dualarch.raw.zst` (1,756,287,279 B): `e18a41b08ac71c01883a73b8d4b94c1ad81be965f972568f93e3dbd8434b23a8`
+  - `x86_64` roothash: `d4d79238973794157dba3ddb380d020262d80b228a1b672196c852043f41c5f7`
+  - `aarch64` roothash: `925e22ebd0dc9ce7fb72e24c1d3787aa648cab7606124570a0ca26d13190b412`
+- **Full graphical end-to-end integration (`sbm-lab test --tier integration`):** Both `aarch64` (HVF, `int-aarch64-18ebcad4c2d656f8-4847-1`, 61.3 s) and `x86_64` (TCG, `int-x86_64-18ebcae5732ae478-490e-1`, 159.1 s) passed all **9 / 9** gates on the exact same unchanged `.raw` image (UEFI menu -> Manage Computer -> dm-verity EROFS Linux -> Iced `sbm-ui` -> GParted with 1 GiB & 2 GiB virtual disks -> clean reboot back to SBM menu with `last_attempt.json` `status=confirmed` and `boot-success.json` consumed, decoy ESP & input hashes unchanged), plus `ramfb` pure software fallback and negative tampered-UKI / corrupted-dm-verity checks. Full details and screenshots are archived in `research/validation/evidence/2026-11-26-graphical-recovery-integration.md`.

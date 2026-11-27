@@ -1,49 +1,46 @@
 # Integrated release candidate for SBM 0.0.1 (REAL sbm-uefi + REAL sbm-core).
 #
 # Both menus come from committed sbm-uefi binaries at the pinned revision.
-# Both Core disks are real Fedora/mkosi sbm-core raw images built from
-# smart-boot-menu/sbm-core (dm-verity verified, EROFS root, signed/unsigned
-# development UKIs).
-#
-# Note: the real Core images were built from sbm-core 0a49e45211 plus local
-# workspace build-script/toram adjustments; their exact SHA-256 digests are
-# pinned below.
+# Both Core disks are real Fedora 45 / mkosi sbm-core raw images built from
+# clean committed smart-boot-menu/sbm-core 50316131251bf10fda467fddccc70931978bdc21
+# (dm-verity verified, EROFS root, labwc + Iced sbm-ui + GParted via XWayland,
+# automatic tiny-skia fallback when wgpu lacks float16 shader capability).
 schema = "sbm-install.media-lock.v1"
 release_version = "0.0.1"
 channel = "beta"
 source_date_epoch = 1795651200
-sbm_common_revision = "57e9b3d4858ed89247cffd6cfe79039d9c1526ef"
+sbm_common_revision = "b3c77141504be71bfad6602d8df628f84f704c7b"
 
 [menu.x86_64]
 path = "../build/inputs-0.0.1/sbm-uefi-x86_64.efi"
 sha256 = "40f55d0f1c864d6c813e428b049b68b0f1332f037413e80243a31d3c4c4c06cb"
 source = "smart-boot-menu/sbm-uefi"
-revision = "562b2276c1e862acf31915eff13cf21ece7a53f2"
+revision = "653012f4b3bf0351b23aede6001ca4ca1879a0af"
 version = "0.1.0"
-note = "artifacts/sbm-x86_64.efi at 562b2276 (preserves embedded UKI cmdline, streams UKI hash up to 2 GiB)"
+note = "artifacts/sbm-x86_64.efi at 653012f4b3bf0351b23aede6001ca4ca1879a0af (preserves embedded UKI cmdline, streams UKI hash up to 2 GiB)"
 
 [menu.aarch64]
 path = "../build/inputs-0.0.1/sbm-uefi-aarch64.efi"
 sha256 = "4a371d288ba6f7490b163d6892b64e46edbf12479b0d5b93008eabae290991f7"
 source = "smart-boot-menu/sbm-uefi"
-revision = "562b2276c1e862acf31915eff13cf21ece7a53f2"
+revision = "653012f4b3bf0351b23aede6001ca4ca1879a0af"
 version = "0.1.0"
-note = "artifacts/sbm-aarch64.efi at 562b2276 (preserves embedded UKI cmdline, streams UKI hash up to 2 GiB)"
+note = "artifacts/sbm-aarch64.efi at 653012f4b3bf0351b23aede6001ca4ca1879a0af (preserves embedded UKI cmdline, streams UKI hash up to 2 GiB)"
 
 [core.x86_64]
 path = "../build/inputs-0.0.1/sbm-core-x86-64.raw"
-sha256 = "9e7e3952d9dcd6a910b12afe8e06c85029cc4adadfc9faa3b29169244fd6f774"
+sha256 = "fbfd9e5b9ad39d2fad7d853bd3634fc43eddb34ee4e48e6a06ffa2adff789a28"
 source = "smart-boot-menu/sbm-core"
-revision = "0a49e452111a243a59e902f179e6511e229d6810"
+revision = "50316131251bf10fda467fddccc70931978bdc21"
 version = "0.1.0"
 fixture = false
-note = "real mkosi sbm-core x86_64 disk image (Fedora 45, EROFS + dm-verity, 80.9 MiB UKI)"
+note = "real mkosi sbm-core x86_64 disk image (Fedora 45, EROFS + dm-verity, labwc + Iced + GParted, 77.2 MiB UKI)"
 
 [core.aarch64]
 path = "../build/inputs-0.0.1/sbm-core-arm64.raw"
-sha256 = "a46f7c5a74df34066853323cc46378a90090c3680e1ffa15459f056dec34d6f5"
+sha256 = "dd85499142edf6ea3b0a6e238d720c7c67360963165d78b85c6672adf443606d"
 source = "smart-boot-menu/sbm-core"
-revision = "0a49e452111a243a59e902f179e6511e229d6810"
+revision = "50316131251bf10fda467fddccc70931978bdc21"
 version = "0.1.0"
 fixture = false
-note = "real mkosi sbm-core arm64 disk image (Fedora 45, EROFS + dm-verity, 74.5 MiB UKI)"
+note = "real mkosi sbm-core arm64 disk image (Fedora 45, EROFS + dm-verity, labwc + Iced + GParted, 71.1 MiB UKI)"
