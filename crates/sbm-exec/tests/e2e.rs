@@ -56,7 +56,6 @@ fn menu_efi(machine: u16) -> Vec<u8> {
 }
 
 struct SharedMedia {
-    _dir: tempfile::TempDir,
     raw_path: PathBuf,
     sidecar_path: PathBuf,
     manifest_path: PathBuf,
@@ -65,7 +64,14 @@ struct SharedMedia {
 fn shared_media() -> &'static SharedMedia {
     static MEDIA: OnceLock<SharedMedia> = OnceLock::new();
     MEDIA.get_or_init(|| {
-        let dir = scratch_dir("shared-media");
+        // Reuse a single deterministic directory rather than a `TempDir` inside
+        // `OnceLock`, which Rust never drops at exit and would otherwise leak a
+        // fresh sparse medium on every test run.
+        let dir = scratch_root().join("shared-media");
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).expect("clean prior shared-media");
+        }
+        std::fs::create_dir_all(&dir).expect("create shared-media");
         let mut lock = format!(
             "schema = \"sbm-install.media-lock.v1\"\nrelease_version = \"0.0.1\"\nchannel = \"beta\"\nsource_date_epoch = {EPOCH}\nsbm_common_revision = \"57e9b3d4858ed89247cffd6cfe79039d9c1526ef\"\n"
         );
@@ -74,7 +80,7 @@ fn shared_media() -> &'static SharedMedia {
             (CpuArch::Aarch64, "aarch64", MACHINE_AARCH64),
         ] {
             let menu_name = format!("menu-{tag}.efi");
-            let menu_path = dir.path().join(&menu_name);
+            let menu_path = dir.join(&menu_name);
             std::fs::write(&menu_path, menu_efi(mach)).expect("menu");
             let menu_sha = sha256_file(&File::open(&menu_path).expect("open")).expect("hash");
             lock.push_str(&format!(
@@ -83,7 +89,7 @@ fn shared_media() -> &'static SharedMedia {
             ));
 
             let core_name = format!("core-{tag}.raw");
-            let core_path = dir.path().join(&core_name);
+            let core_path = dir.join(&core_name);
             fixture::build_core_fixture(
                 &CoreFixtureSpec {
                     arch,
@@ -101,11 +107,11 @@ fn shared_media() -> &'static SharedMedia {
                 "1".repeat(40)
             ));
         }
-        let lock_path = dir.path().join("media.lock.toml");
+        let lock_path = dir.join("media.lock.toml");
         std::fs::write(&lock_path, lock).expect("lock");
         let built = assemble::build(&BuildOptions {
             lock_path,
-            out_dir: dir.path().join("out"),
+            out_dir: dir.join("out"),
             git_commit: COMMIT.into(),
             zstd_level: 3,
             compress: false,
@@ -113,7 +119,6 @@ fn shared_media() -> &'static SharedMedia {
         })
         .expect("build fixture medium");
         SharedMedia {
-            _dir: dir,
             raw_path: built.raw.clone(),
             sidecar_path: PathBuf::from(format!("{}.sha256", built.raw.display())),
             manifest_path: built.release_manifest,
