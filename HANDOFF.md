@@ -1,46 +1,82 @@
 # Agent 07 Handoff — `smart-boot-menu/install`
 
-**Date:** 2026-11-26  
-**Owner Role:** Agent 07 — Installer, Updater & Distribution (`smart-boot-menu/install`)  
-**Workspace Verification:** `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (**61 / 61 passed**).
+**Date:** 2026-11-27  
+**Owner Role:** Agent 07 — Architecture-Specific SBM Release Media & Artifact Integrity (`smart-boot-menu/install`)  
+**Workspace Verification:** `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo nextest run --workspace` & `cargo test --workspace` (**76 / 76 passed**), `cargo check --manifest-path ../sbm-lab/Cargo.toml` (**clean**).
 
 ## Completed Deliverables
 
-### Phase 1 — Deterministic Dual-Arch Boot Media (`Verified`)
-- [`crates/sbm-media`](crates/sbm-media): Pure-Rust (`#![forbid(unsafe_code)]`) deterministic GPT + FAT32 ESP + DPS PARTUUID + dm-verity assembler and verifier.
-- [`media/0.0.1-fixture.lock.toml`](media/0.0.1-fixture.lock.toml) + [`scripts/fetch-inputs.sh`](scripts/fetch-inputs.sh), [`scripts/build-media.sh`](scripts/build-media.sh), [`scripts/check-reproducible.sh`](scripts/check-reproducible.sh): verified bit-for-bit reproducible across two builds and booted in `sbm-lab` on both `aarch64` and `x86_64`.
-- [`media/0.0.1.lock.toml`](media/0.0.1.lock.toml): pins real committed `sbm-uefi` (`562b2276`) and real mkosi-built Fedora 45 `sbm-core` images (`x86_64` and `aarch64`). Assembled `sbm-0.0.1-uefi-dualarch.raw` (`c7ff8cc1...`, 2.06 GiB) passed full `media verify` and booted end-to-end (`sbm-uefi` -> `SBM Core Slot A` -> `systemd-veritysetup@root` -> EROFS root -> `sbm-cored` -> `sbm-core login:`) on **both `aarch64` (HVF) and `x86_64` (TCG)** using the exact same unchanged `.raw` image behind disposable QCOW2 overlays.
+### 1. Architecture-Specific Media Assembly (ADR-009 Amendment & Spec 03 §9)
+- One architecture-aware assembler in [`crates/sbm-media`](crates/sbm-media) supporting:
+  - **`x86_64`** (primary recommended): 3 GPT partitions (`esp` 256 MiB FAT32 + `root-x86-64` + `root-x86-64-verity`), architecture-isolated ESP (`BOOTX64.EFI` + `sbm-core-x86_64.efi` only).
+  - **`aarch64`** (primary recommended): 3 GPT partitions (`esp` 256 MiB FAT32 + `root-arm64` + `root-arm64-verity`), architecture-isolated ESP (`BOOTAA64.EFI` + `sbm-core-aarch64.efi` only).
+  - **`dualarch`** (optional experimental, non-gating): 5 GPT partitions (`esp` 512 MiB FAT32 + both arches' root/verity) with explicit experimental warnings in `media.json`, `build-receipt.json`, and CLI output.
+- **FAT32 & ESP right-sizing:** Single-arch ESPs use 256 MiB with deterministic 2 KiB clusters (`~130,000` clusters, strictly compliant with Microsoft FATGEN103's `>= 65,525`-cluster FAT32 threshold), saving **256 MiB** per single-arch image while leaving **~178–184 MiB free** (~3x Spec 03's 64 MiB floor, enough headroom for a second A/B recovery UKI). 1 MiB GPT alignment (`< 2 MiB` overhead) and full dm-verity/DPS PARTUUID safeguards are preserved.
+- Both single-arch and multi-arch lockfiles are supported; `media check-lock`, `media build`, and `media verify` fail closed on missing architectures, mismatched `--arch`, or foreign-architecture EFI binaries.
 
-### Phase 2 — Image-File-Only Installer Foundation (`Verified`)
-- [`crates/sbm-plan`](crates/sbm-plan): Strictly read-only discovery, stable disk identity, existing-ESP bootloader & encryption scanning, install/uninstall planning, safety gates, and backup manifests. Static audit test [`crates/sbm-plan/tests/read_only.rs`](crates/sbm-plan/tests/read_only.rs) enforces zero write APIs.
-- [`crates/sbm-exec`](crates/sbm-exec): Strictly separated image-file-only execution (`TargetImage::open` rejects device nodes, `/dev/*`, symlinks), pre-write MBR/GPT/ESP backup, append-only fsynced JSONL operation log, dm-verity post-verification, fault/crash injection, automatic rollback, and backup restore.
-- End-to-end tests in [`crates/sbm-exec/tests/e2e.rs`](crates/sbm-exec/tests/e2e.rs) (8 tests) and [`crates/sbm-install/tests/cli.rs`](crates/sbm-install/tests/cli.rs) (1 test).
+### 2. Complete Release Metadata & Provenance (Spec 07 & ADR-011)
+- Canonical **`release-manifest.v1.json`** (schema `1.1`) emitted and validated via `validate_release_manifest`:
+  - Populated `artifacts` (`sbm-uefi` + `sbm-core-uki`) with exact `size_bytes`, `sha256`, `arch`, `platform`, `sbat_generation`, and optional `signature_bundle_url`.
+  - Architecture-specific `media` records (`.raw` and `.raw.zst` when compressed).
+  - Immutable `git_commit`, `published_at_unix` (`source_date_epoch`), and `minimum_protocol_major`/`minor`.
+- Complete **`build-receipt.json`**:
+  - Compile-time toolchain provenance (`rustc_version`, `build_target`, `zstd_library`, `zstd_level`, `compressed`).
+  - Verified companion mkosi package provenance (`package_manifest` JSON + optional `package_licenses` TSV pinned by SHA-256: Fedora 45, 501 packages on `x86_64`, 497 packages on `aarch64`).
+  - Full parsed `.sbat` rows for both `sbm-uefi` and `sbm-core` UKIs.
+  - Honest PE Authenticode inspection (`unsigned` vs. `unverified-signature-present`; `production_secure_boot_claimed: false` always) and explicit `trust_boundary` disclosure (`unsigned-local-assembly`, `production_tuf_signed: false`, `secure_boot_production_claimed: false`).
+  - Exact reproducible `build` and `verify` commands with zero host filesystem path leaks.
+- `sbm-plan::verify_media`, `sbm-install media verify`, and `sbm-release::publish_dev_tuf` / `check_manifest_compat` all enforce complete `release-manifest.v1.json` validation, embedded EFI artifact digest matching, architecture coverage, fail-closed `--min-sbat-generation`, and strict dev-vs-prod TUF key separation.
 
-### Phase 3 — Safety Research (`Completed`)
-- [`docs/SAFETY.md`](docs/SAFETY.md): Covers Secure Boot, BitLocker & TPM PCRs, ESP capacity (including 100 MiB Windows ESPs vs ~75–81 MiB real UKIs), Windows Fast Startup & hibernation, Linux bootloaders & LUKS, multi-disk / multi-ESP ambiguity, UEFI NVRAM limits, power-loss write ordering, Apple-protected layouts (`sbm-as` delegation), host-disk safeguards, and an honest capability matrix.
+### 3. Modular Distribution Profiles (ADR-012)
+- Declarative profile presets in [`crates/sbm-media/src/profile.rs`](crates/sbm-media/src/profile.rs) and `sbm-install media profiles [--json]`:
+  - `offline-full` — **supported in 0.0.1**.
+  - `efi-only`, `net-ondemand`, `cached-usb`, `cached-ssd`, `ram-only`, `modular-custom` — **recognized presets, explicitly deferred beyond 0.0.1** (fail closed without partial outputs; no premature network bootstrap, `systemd-sysext` lifecycle, or desktop app code).
 
-### Phase 4 — Signed Releases, Compatibility & A/B Slot Updates (`Prototype Verified on Image Files`)
-- [`crates/sbm-release`](crates/sbm-release) + [`crates/sbm-install/src/release_cmd.rs`](crates/sbm-install/src/release_cmd.rs):
-  - Development-key TUF v1.0.33 publishing & verification via `tough` (`sbm-install release dev-publish|verify`), strictly separated from production keys (`KeyScope::Development` rejected unless `--allow-dev-keys` is explicitly passed; key directory must stay outside repo output).
-  - Spec 07 compatibility checks (`ProtocolVersion`, channel allowlist, architecture coverage, SBAT generation floor, monotonic TUF targets version floor).
-  - A/B recovery slot update (`slot-a` <-> `slot-b`), dm-verity-verified rollback with unhealthy-slot marking, and clean multi-slot uninstall removing all 4 SBM partitions and restoring the pre-install GPT `table_sha256`.
-  - Integration tests in [`crates/sbm-release/tests/release_ab.rs`](crates/sbm-release/tests/release_ab.rs) plus CLI smoke test on real `0.0.1` `release-manifest.json`.
+### 4. Measured Real-Artifact Sizes (`media/0.0.1.lock.toml`, Fedora 45 Core `50316131`, UEFI `653012f`)
 
-### Documentation & Evidence
-- [`README.md`](README.md), [`docs/IMPLEMENTATION_PLAN.md`](docs/IMPLEMENTATION_PLAN.md), [`docs/IMAGE_LAYOUT.md`](docs/IMAGE_LAYOUT.md), [`docs/BUILD.md`](docs/BUILD.md), [`docs/INSPECT.md`](docs/INSPECT.md), [`docs/SAFETY.md`](docs/SAFETY.md), [`docs/RELEASES.md`](docs/RELEASES.md), [`docs/FLASHING.md`](docs/FLASHING.md), [`docs/apple-silicon.md`](docs/apple-silicon.md).
-- [`docs/evidence/2026-11-26-integrated-media-lab.md`](docs/evidence/2026-11-26-integrated-media-lab.md) + verified screenshots under [`screenshots/`](screenshots/).
+| Target | Profile | Status | Partitions | ESP (FAT32) | ESP Free | `.raw` Size | `.raw.zst` (zstd-9) |
+|---|---|---|---|---|---|---|---|
+| `x86_64` | `offline-full` | **Primary recommended** | 3 | 256 MiB | 177.59 MiB | 1,120,927,744 B (1,069.0 MiB / 1.04 GiB) | 896,029,856 B (854.52 MiB) |
+| `aarch64` | `offline-full` | **Primary recommended** | 3 | 256 MiB | 183.71 MiB | 1,097,859,072 B (1,047.0 MiB / 1.02 GiB) | 860,400,574 B (820.54 MiB) |
+| `dualarch` | `offline-full` | Optional experimental | 5 | 512 MiB | 362.30 MiB | 2,216,689,664 B (2,114.0 MiB / 2.06 GiB) | 1,756,299,198 B (1,674.94 MiB) |
 
-## Upstream Coordination
+Native `aarch64` reproducibility verified via `./scripts/check-reproducible.sh --arch aarch64 --no-compress media/0.0.1.lock.toml`: all 4 outputs byte-identical (`build/repro/repro-report.json`), duplicate raw images pruned automatically.
 
-- **`smart-boot-menu/sbm-common#2`:** Filed Interface Change Protocol proposal for `StorageOp::CreatePartition` (`unique_guid`, `attributes`) and `SetPartitionFlags` drift between Spec 04 and `sbm-types`.
-- **`smart-boot-menu/install#1`:** Updated with 0.0.1 dual-arch assembly & verification summary.
-- **`smart-boot-menu/sbm-lab#2`:** Shared verified dual-arch `0.0.1` artifact details, DPS PARTUUIDs, boot markers, and `virtio-gpu` observation for Agent 03's integration tier.
+## Handoff Commands for Agent 13 (Once Agent 15 Lands Final `sbm-uefi`)
 
-## Explicitly Unverified / Deferred Items (Next Milestone)
+Do **not** conduct final 0.0.1 full-system qualification on the obsolete `653012f` UEFI binaries. Once Agent 15 (`sbm-uefi#1`) commits final `artifacts/sbm-{x86_64,aarch64}.efi`:
 
-1. **Physical hardware testing:** Only QEMU/OVMF (`hvf` + `tcg`) runs have been executed (`N = 1` functional checks). Physical x86_64 and aarch64 laptop USB boot remains unverified.
-2. **Physical block-device writes & host UEFI NVRAM (`BootXXXX`/`BootOrder`) updates:** Intentionally refused in this milestone.
-3. **Production TUF signing & Secure Boot signing:** Production offline threshold root ceremony, HTTPS transport in `tough`, and Secure Boot `shim`/PE signing are not yet held; `0.0.1` binaries are unsigned.
-4. **Clean committed `sbm-core` release tag:** The real `sbm-core` images pinned by digest in `media/0.0.1.lock.toml` were built from `0a49e45211` plus local uncommitted adjustments; once `sbm-core` commits and tags its `0.0.1` images, refresh `media/0.0.1.lock.toml` and rebuild.
-5. **Graphical `virtio-gpu` session gate:** `sbm-uefi-{aarch64,x86_64}` lab profiles use `ramfb`/`VGA`, where `sbm-session` (`labwc`) restarts; graphical `sbm-shell` + GParted + reboot-back-to-SBM integration testing belongs in `sbm-lab#2`.
-6. **Native Apple Silicon installation:** Delegated to `smart-boot-menu/sbm-as` per [`docs/apple-silicon.md`](docs/apple-silicon.md).
+```bash
+cd ~/gh/smart-boot-menu/install
+
+# 1. Stage Agent 15's final committed UEFI binaries (reuse immutable sbm-core images + manifests)
+UEFI_REV="<AGENT_15_FINAL_COMMIT>"
+git -C ../sbm-uefi show "${UEFI_REV}:artifacts/sbm-x86_64.efi"  > build/inputs-0.0.1/sbm-uefi-x86_64.efi
+git -C ../sbm-uefi show "${UEFI_REV}:artifacts/sbm-aarch64.efi" > build/inputs-0.0.1/sbm-uefi-aarch64.efi
+shasum -a 256 build/inputs-0.0.1/sbm-uefi-*.efi
+# Update [menu.x86_64] and [menu.aarch64] sha256 + revision in media/0.0.1.lock.toml and commit.
+
+# 2. Assemble & independently verify both primary release architectures
+./scripts/build-media.sh --arch x86_64  --profile offline-full media/0.0.1.lock.toml build/out/0.0.1-x86_64
+./scripts/build-media.sh --arch aarch64 --profile offline-full media/0.0.1.lock.toml build/out/0.0.1-aarch64
+
+# 3. Verify bit-for-bit reproducibility (prunes duplicate images, writes build/repro/repro-report.json)
+./scripts/check-reproducible.sh --arch aarch64 media/0.0.1.lock.toml
+./scripts/check-reproducible.sh --arch x86_64  media/0.0.1.lock.toml
+
+# 4. Qualify each architecture independently in sbm-lab using disposable QCOW2 overlays
+mkdir -p build/qual-0.0.1
+qemu-img create -f qcow2 -F raw -b "$(pwd)/build/out/0.0.1-aarch64/sbm-0.0.1-uefi-aarch64.raw" build/qual-0.0.1/aarch64.qcow2
+SBM_LAB_ROOT="$(pwd)/../sbm-lab" ../sbm-lab/target/release/sbm-lab test --tier integration --image "$(pwd)/build/qual-0.0.1/aarch64.qcow2" --arch aarch64
+
+qemu-img create -f qcow2 -F raw -b "$(pwd)/build/out/0.0.1-x86_64/sbm-0.0.1-uefi-x86_64.raw" build/qual-0.0.1/x86_64.qcow2
+SBM_LAB_ROOT="$(pwd)/../sbm-lab" ../sbm-lab/target/release/sbm-lab test --tier integration --image "$(pwd)/build/qual-0.0.1/x86_64.qcow2" --arch x86_64
+```
+
+## Remaining Dependencies & Unresolved Release Blockers
+
+1. **Agent 15 (`smart-boot-menu/sbm-uefi#1` — OPEN):** Final `sbm-uefi` binaries (`x86_64` and `aarch64`) with corrected UEFI performance, security, and handoff behavior have not yet landed; `media/0.0.1.lock.toml` still pins `653012f` until Agent 15 merges.
+2. **Agent 13 final qualification (`sbm-lab`):** Must run on the rebuilt `x86_64` and `aarch64` media once Agent 15's UEFI binaries are pinned in `media/0.0.1.lock.toml`.
+3. **Production release trust (deferred per `RELEASE_GATES.md` / Spec 07):** Production offline threshold TUF root ceremony and production Secure Boot `shim`/PE signing have not been held; `0.0.1` binaries remain unsigned for Secure Boot (`secure_boot_production_claimed: false`).
+4. **Physical hardware verification:** USB boot on physical `x86_64` and generic `aarch64` UEFI hardware remains unverified (QEMU/OVMF only so far).
+5. **Out-of-scope future milestones (explicitly NOT started here):** Physical internal SSD installer (`install#2`, 0.0.2), `SBM Manager` desktop provisioning app (`install#3`, 0.0.3), and native Apple Silicon installation (`sbm-as`).

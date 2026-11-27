@@ -18,6 +18,7 @@ use sbm_media::fixture::{self, CoreFixtureSpec};
 use sbm_media::gpt::{self, GptPartition, Guid, types};
 use sbm_media::io::{MIB, Slice, read_vec_at, sha256_file, sha256_range, write_at};
 use sbm_media::pe::{self, MACHINE_AARCH64, MACHINE_X86_64};
+use sbm_media::profile::{DistributionProfile, MediaTarget};
 use sbm_plan::detect::Content;
 use sbm_plan::esp_scan::{LoaderKind, SbmPresence};
 use sbm_plan::{
@@ -67,14 +68,14 @@ fn shared_media() -> &'static SharedMedia {
         // Reuse a single deterministic, immutable fixture medium across runs
         // and across concurrent test processes (e.g. `cargo-nextest`). Build
         // into a private staging directory and atomically publish into place.
-        let dir = scratch_root().join("shared-media-v1");
+        let dir = scratch_root().join("shared-media-v2");
         let raw_path = dir.join("out/sbm-0.0.1-uefi-dualarch-fixture.raw");
         let sidecar_path = PathBuf::from(format!("{}.sha256", raw_path.display()));
-        let manifest_path = dir.join("out/release-manifest.json");
+        let manifest_path = dir.join("out/release-manifest.v1.json");
         let ready = || raw_path.is_file() && sidecar_path.is_file() && manifest_path.is_file();
 
         if !ready() {
-            let lock_file = scratch_root().join("shared-media-v1.lock");
+            let lock_file = scratch_root().join("shared-media-v2.lock");
             let mut acquired = false;
             for _ in 0..600 {
                 if ready() {
@@ -99,7 +100,7 @@ fn shared_media() -> &'static SharedMedia {
                 let stage = scratch_dir("shared-media-stage");
                 let sdir = stage.path();
                 let mut lock = format!(
-                    "schema = \"sbm-install.media-lock.v1\"\nrelease_version = \"0.0.1\"\nchannel = \"beta\"\nsource_date_epoch = {EPOCH}\nsbm_common_revision = \"57e9b3d4858ed89247cffd6cfe79039d9c1526ef\"\n"
+                    "schema = \"sbm-install.media-lock.v1\"\nrelease_version = \"0.0.1\"\nchannel = \"beta\"\nsource_date_epoch = {EPOCH}\nsbm_common_revision = \"b3c77141504be71bfad6602d8df628f84f704c7b\"\n"
                 );
                 for (arch, tag, mach) in [
                     (CpuArch::X86_64, "x86_64", MACHINE_X86_64),
@@ -141,6 +142,9 @@ fn shared_media() -> &'static SharedMedia {
                     lock_path,
                     out_dir: sdir.join("out"),
                     git_commit: COMMIT.into(),
+                    target: Some(MediaTarget::DualArch),
+                    profile: DistributionProfile::OfflineFull,
+                    esp_mib: None,
                     zstd_level: 3,
                     compress: false,
                     lab_one_shot: None,
@@ -1321,4 +1325,97 @@ fn fault_injection_rolls_back_and_crash_restores_cleanly() {
         write_at(&f, 512, &[b ^ 0xff]).expect("flip");
     }
     assert!(restore(&crashed, &bad_bak, None).is_err());
+}
+
+#[test]
+fn single_arch_media_verification_and_tampered_manifest_rejection() {
+    let dir = scratch_dir("single-arch-plan");
+    let arch = CpuArch::Aarch64;
+    let mach = MACHINE_AARCH64;
+    let menu_path = dir.path().join("menu-aarch64.efi");
+    std::fs::write(&menu_path, menu_efi(mach)).expect("menu");
+    let menu_sha = sha256_file(&File::open(&menu_path).expect("open")).expect("hash");
+
+    let core_path = dir.path().join("core-aarch64.raw");
+    fixture::build_core_fixture(
+        &CoreFixtureSpec {
+            arch,
+            base_efi: fixture::synthetic_efi_app(mach),
+            version: "0.0.1-fixture".into(),
+            source_date_epoch: EPOCH,
+            data_mib: 1,
+        },
+        &core_path,
+    )
+    .expect("core fixture");
+    let core_sha = sha256_file(&File::open(&core_path).expect("open")).expect("hash");
+
+    let lock = format!(
+        "schema = \"sbm-install.media-lock.v1\"\nrelease_version = \"0.0.1\"\nchannel = \"beta\"\nsource_date_epoch = {EPOCH}\nsbm_common_revision = \"b3c77141504be71bfad6602d8df628f84f704c7b\"\n\n[menu.aarch64]\npath = \"menu-aarch64.efi\"\nsha256 = \"{menu_sha}\"\nsource = \"smart-boot-menu/install-tests\"\nrevision = \"{rev}\"\nversion = \"0.0.1\"\nfixture = false\n\n[core.aarch64]\npath = \"core-aarch64.raw\"\nsha256 = \"{core_sha}\"\nsource = \"smart-boot-menu/install-tests\"\nrevision = \"{rev}\"\nversion = \"0.0.1\"\nfixture = true\n",
+        rev = "1".repeat(40)
+    );
+    let lock_path = dir.path().join("media.lock.toml");
+    std::fs::write(&lock_path, lock).expect("lock");
+    let built = assemble::build(&BuildOptions {
+        lock_path,
+        out_dir: dir.path().join("out"),
+        git_commit: COMMIT.into(),
+        target: Some(MediaTarget::Aarch64),
+        profile: DistributionProfile::OfflineFull,
+        esp_mib: None,
+        zstd_level: 3,
+        compress: false,
+        lab_one_shot: None,
+    })
+    .expect("build aarch64 medium");
+
+    let sidecar = PathBuf::from(format!("{}.sha256", built.raw.display()));
+    let verified = verify_media(
+        &built.raw,
+        &MediaCheck {
+            sidecar: Some(&sidecar),
+            release_manifest: Some(&built.release_manifest),
+        },
+    )
+    .expect("verify single-arch medium");
+    assert!(verified.arch(CpuArch::Aarch64).is_some());
+    assert!(verified.arch(CpuArch::X86_64).is_none());
+
+    // Tampered release-manifest.v1.json (empty artifacts) must be refused.
+    let bad_empty = dir.path().join("bad-empty.json");
+    let mut val: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&built.release_manifest).expect("read"))
+            .expect("json");
+    val["artifacts"] = serde_json::json!([]);
+    std::fs::write(&bad_empty, serde_json::to_vec_pretty(&val).expect("ser")).expect("write");
+    assert!(
+        verify_media(
+            &built.raw,
+            &MediaCheck {
+                sidecar: Some(&sidecar),
+                release_manifest: Some(&bad_empty),
+            },
+        )
+        .is_err(),
+        "empty artifacts in release-manifest.v1.json must be rejected"
+    );
+
+    // Tampered artifact SHA-256 must be refused even when media SHA-256 matches.
+    let bad_art = dir.path().join("bad-artifact-sha.json");
+    let mut val: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&built.release_manifest).expect("read"))
+            .expect("json");
+    val["artifacts"][0]["sha256"] = serde_json::json!("f".repeat(64));
+    std::fs::write(&bad_art, serde_json::to_vec_pretty(&val).expect("ser")).expect("write");
+    assert!(
+        verify_media(
+            &built.raw,
+            &MediaCheck {
+                sidecar: Some(&sidecar),
+                release_manifest: Some(&bad_art),
+            },
+        )
+        .is_err(),
+        "tampered artifact digest in release-manifest.v1.json must be rejected"
+    );
 }

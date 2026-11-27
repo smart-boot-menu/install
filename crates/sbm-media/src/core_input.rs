@@ -1,18 +1,20 @@
 //! Ingestion and validation of one native SBM Core disk image (the mkosi
 //! `Format=disk` output) and of one SBM UEFI menu binary.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use sbm_types::CpuArch;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::erofs::{self, ErofsInfo};
 use crate::error::{MediaError, Result};
 use crate::esp;
 use crate::gpt::{self, Gpt, GptPartition, types};
 use crate::io::{read_vec_at, sha256_file, sha256_hex};
-use crate::lock::{LockedInput, arch_name};
-use crate::pe::{self, PeInfo, UkiInfo};
+use crate::lock::{self, LockedInput, arch_name};
+use crate::metadata::PackageProvenance;
+use crate::pe::{self, PeInfo, SbatInfo, UkiInfo};
 use crate::safety::{RegularInput, open_regular_input};
 use crate::verity::{self, VerityReport};
 
@@ -20,6 +22,8 @@ use crate::verity::{self, VerityReport};
 pub const UKI_LIMIT: u64 = 1024 * 1024 * 1024;
 /// Menu binaries larger than this are refused.
 pub const MENU_LIMIT: u64 = 64 * 1024 * 1024;
+/// Companion package manifest / license TSV size limit.
+pub const PROVENANCE_LIMIT: u64 = 32 * 1024 * 1024;
 
 pub fn root_type(arch: CpuArch) -> gpt::Guid {
     match arch {
@@ -72,6 +76,7 @@ pub struct MenuInput {
     pub bytes: Vec<u8>,
     pub sha256: String,
     pub pe: PeInfo,
+    pub sbat: Option<SbatInfo>,
 }
 
 pub fn load_menu(path: &Path, locked: &LockedInput, arch: CpuArch) -> Result<MenuInput> {
@@ -85,7 +90,8 @@ pub fn load_menu(path: &Path, locked: &LockedInput, arch: CpuArch) -> Result<Men
     let sha256 = sha256_hex(&bytes);
     check_digest(&what, &locked.sha256, &sha256)?;
     let info = pe::require_efi_app(&bytes, arch, &what)?;
-    if !locked.fixture && !info.has_section(".sbat") {
+    let sbat = info.parse_sbat(&bytes, &what)?;
+    if !locked.fixture && sbat.is_none() {
         return Err(MediaError::input(
             &what,
             "release menu binaries must carry .sbat",
@@ -102,6 +108,7 @@ pub fn load_menu(path: &Path, locked: &LockedInput, arch: CpuArch) -> Result<Men
         bytes,
         sha256,
         pe: info,
+        sbat,
     })
 }
 
@@ -307,4 +314,106 @@ pub fn load_core(path: &Path, locked: &LockedInput, arch: CpuArch) -> Result<Cor
         verity_report: report,
         summary,
     })
+}
+
+#[derive(Debug, Deserialize)]
+struct MkosiManifestConfig {
+    #[serde(default)]
+    distribution: Option<String>,
+    #[serde(default)]
+    release: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MkosiManifest {
+    #[serde(default)]
+    config: Option<MkosiManifestConfig>,
+    #[serde(default)]
+    packages: Vec<serde_json::Value>,
+}
+
+/// Verify and summarise optional package provenance files pinned on a
+/// [`LockedInput`] (mkosi JSON manifest and/or package-licenses TSV).
+pub fn load_package_provenance(
+    lock_path: &Path,
+    locked: &LockedInput,
+    what: &str,
+) -> Result<Option<PackageProvenance>> {
+    if locked.package_manifest.is_none() && locked.package_licenses.is_none() {
+        return Ok(None);
+    }
+    let mut prov = PackageProvenance {
+        manifest_filename: None,
+        manifest_sha256: None,
+        distribution: None,
+        release: None,
+        package_count: None,
+        licenses_filename: None,
+        licenses_sha256: None,
+        license_entry_count: None,
+    };
+    if let (Some(rel), Some(expected_sha)) = (
+        locked.package_manifest.as_deref(),
+        locked.package_manifest_sha256.as_deref(),
+    ) {
+        let full = lock::resolve_relative(lock_path, rel);
+        let input = open_regular_input(&full)?;
+        if input.size > PROVENANCE_LIMIT {
+            return Err(MediaError::input(
+                what,
+                "package_manifest exceeds 32 MiB size limit",
+            ));
+        }
+        let mut bytes = Vec::with_capacity(input.size as usize);
+        (&input.file)
+            .read_to_end(&mut bytes)
+            .map_err(|e| MediaError::io(&full, e))?;
+        let actual_sha = sha256_hex(&bytes);
+        check_digest(
+            &format!("{what}.package_manifest"),
+            expected_sha,
+            &actual_sha,
+        )?;
+        let parsed: MkosiManifest = serde_json::from_slice(&bytes).map_err(|e| {
+            MediaError::input(
+                format!("{what}.package_manifest"),
+                format!("not valid mkosi manifest JSON: {e}"),
+            )
+        })?;
+        prov.manifest_filename = full.file_name().map(|n| n.to_string_lossy().to_string());
+        prov.manifest_sha256 = Some(actual_sha);
+        if let Some(cfg) = parsed.config {
+            prov.distribution = cfg.distribution;
+            prov.release = cfg.release;
+        }
+        prov.package_count = Some(parsed.packages.len());
+    }
+    if let (Some(rel), Some(expected_sha)) = (
+        locked.package_licenses.as_deref(),
+        locked.package_licenses_sha256.as_deref(),
+    ) {
+        let full = lock::resolve_relative(lock_path, rel);
+        let input = open_regular_input(&full)?;
+        if input.size > PROVENANCE_LIMIT {
+            return Err(MediaError::input(
+                what,
+                "package_licenses exceeds 32 MiB size limit",
+            ));
+        }
+        let mut text = String::new();
+        (&input.file)
+            .read_to_string(&mut text)
+            .map_err(|e| MediaError::io(&full, e))?;
+        let actual_sha = sha256_hex(text.as_bytes());
+        check_digest(
+            &format!("{what}.package_licenses"),
+            expected_sha,
+            &actual_sha,
+        )?;
+        let entries = text.lines().filter(|l| !l.trim().is_empty()).count();
+        prov.licenses_filename = full.file_name().map(|n| n.to_string_lossy().to_string());
+        prov.licenses_sha256 = Some(actual_sha);
+        prov.license_entry_count = Some(entries);
+    }
+    Ok(Some(prov))
 }

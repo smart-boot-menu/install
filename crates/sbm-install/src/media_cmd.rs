@@ -8,16 +8,23 @@ use sbm_media::assemble::{self, BuildOptions, DEFAULT_ZSTD_LEVEL};
 use sbm_media::fixture::{self, CoreFixtureSpec};
 use sbm_media::lock::{self, parse_arch};
 use sbm_media::metadata;
+use sbm_media::profile::{DistributionProfile, MediaTarget};
 use sbm_media::safety::open_regular_input;
 use sbm_media::verify::{self, VerifyOptions};
-use sbm_types::ReleaseManifest;
+use sbm_types::{ComponentKind, CpuArch, ReleaseManifest};
 
 #[derive(Debug, Subcommand)]
 pub enum MediaCmd {
-    /// Assemble the dual-architecture GPT medium from a media lock.
+    /// Assemble an architecture-specific (`x86_64`, `aarch64`) or optional
+    /// experimental `dualarch` GPT medium from a media lock.
     Build(BuildArgs),
     /// Verify an assembled raw medium end to end (read-only).
     Verify(VerifyArgs),
+    /// List ADR-012 distribution profiles and supported target presets.
+    Profiles {
+        #[arg(long)]
+        json: bool,
+    },
     /// Describe any disk image file: GPT, FAT, EFI binaries, verity, EROFS.
     Inspect {
         image: PathBuf,
@@ -43,6 +50,10 @@ pub enum MediaCmd {
     CheckLock {
         #[arg(long)]
         lock: PathBuf,
+        /// Optional target architecture (`native`, `x86_64`, `aarch64`, `dualarch`).
+        /// When omitted, verifies every architecture present in the lock.
+        #[arg(long)]
+        arch: Option<String>,
     },
     /// Write a labelled fixture Core disk image (NOT SBM Core).
     FixtureCore(FixtureArgs),
@@ -57,6 +68,17 @@ pub struct BuildArgs {
     /// Full commit recorded as ReleaseManifest.git_commit.
     #[arg(long)]
     pub git_commit: String,
+    /// Target architecture set: `x86_64`, `aarch64`, `native`, or optional
+    /// experimental `dualarch`. Defaults to the lockfile's single/default
+    /// target or the host's native architecture.
+    #[arg(long)]
+    pub arch: Option<String>,
+    /// ADR-012 distribution profile preset (0.0.1 supports `offline-full`).
+    #[arg(long, default_value = "offline-full")]
+    pub profile: String,
+    /// Optional minimum ESP size override in MiB (cannot go below Spec 03 floor).
+    #[arg(long)]
+    pub esp_mib: Option<u64>,
     #[arg(long, default_value_t = DEFAULT_ZSTD_LEVEL)]
     pub zstd_level: i32,
     #[arg(long)]
@@ -72,10 +94,13 @@ pub struct BuildArgs {
 #[derive(Debug, Args)]
 pub struct VerifyArgs {
     pub image: PathBuf,
+    /// Require a specific target architecture set (`x86_64`, `aarch64`, `dualarch`, or `native`).
+    #[arg(long)]
+    pub arch: Option<String>,
     /// Skip recomputing the dm-verity trees.
     #[arg(long)]
     pub quick: bool,
-    /// Also require the image digest to appear in this release manifest.
+    /// Also require the image digest and component artifacts to match this `release-manifest.v1.json`.
     #[arg(long)]
     pub release_manifest: Option<PathBuf>,
     /// Also require the image digest to match this sidecar.
@@ -111,6 +136,7 @@ pub fn run(cmd: MediaCmd) -> Result<()> {
     match cmd {
         MediaCmd::Build(args) => build(args),
         MediaCmd::Verify(args) => verify_cmd(args),
+        MediaCmd::Profiles { json } => list_profiles(json),
         MediaCmd::Inspect { image, json } => inspect(&image, json),
         MediaCmd::Cat { image, path } => cat(&image, &path),
         MediaCmd::CheckCore {
@@ -118,16 +144,95 @@ pub fn run(cmd: MediaCmd) -> Result<()> {
             image,
             fixture,
         } => check_core(&arch, &image, fixture),
-        MediaCmd::CheckLock { lock } => check_lock(&lock),
+        MediaCmd::CheckLock { lock, arch } => check_lock(&lock, arch.as_deref()),
         MediaCmd::FixtureCore(args) => fixture_core(args),
     }
 }
 
+fn parse_target_opt(arg: Option<&str>) -> Result<Option<MediaTarget>> {
+    match arg {
+        None => Ok(None),
+        Some(s) => MediaTarget::parse(s).map(Some).with_context(|| {
+            format!("--arch must be native, x86_64, aarch64, or dualarch (got {s:?})")
+        }),
+    }
+}
+
+fn list_profiles(json: bool) -> Result<()> {
+    if json {
+        let profiles: Vec<serde_json::Value> = DistributionProfile::ALL
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "profile": p.as_str(),
+                    "supported_in_0_0_1": p.is_supported_in_0_0_1(),
+                    "description": p.description(),
+                })
+            })
+            .collect();
+        let targets: Vec<serde_json::Value> = MediaTarget::ALL
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "target": t.slug(),
+                    "experimental": t.is_experimental(),
+                    "min_esp_mib": t.min_esp_bytes() / sbm_media::io::MIB,
+                    "partitions": t.expected_partitions(),
+                    "architectures": t.arches().iter().map(|a| lock::arch_name(*a)).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "profiles": profiles,
+                "targets": targets,
+            }))?
+        );
+        return Ok(());
+    }
+    println!("Distribution profiles (ADR-012):");
+    for p in DistributionProfile::ALL {
+        let status = if p.is_supported_in_0_0_1() {
+            "0.0.1"
+        } else {
+            "deferred"
+        };
+        println!("  {:<16} [{:<8}] {}", p.as_str(), status, p.description());
+    }
+    println!("\nMedia targets (ADR-009):");
+    for t in MediaTarget::ALL {
+        let status = if t.is_experimental() {
+            "experimental"
+        } else {
+            "recommended"
+        };
+        println!(
+            "  {:<16} [{:<12}] {} partitions, >= {} MiB ESP",
+            t.slug(),
+            status,
+            t.expected_partitions(),
+            t.min_esp_bytes() / sbm_media::io::MIB
+        );
+    }
+    Ok(())
+}
+
 fn build(args: BuildArgs) -> Result<()> {
+    let target = parse_target_opt(args.arch.as_deref())?;
+    let profile = DistributionProfile::parse(&args.profile).with_context(|| {
+        format!(
+            "unknown --profile {:?}; run `sbm-install media profiles` to list valid presets",
+            args.profile
+        )
+    })?;
     let result = assemble::build(&BuildOptions {
         lock_path: args.lock,
         out_dir: args.out_dir,
         git_commit: args.git_commit,
+        target,
+        profile,
+        esp_mib: args.esp_mib,
         zstd_level: args.zstd_level,
         compress: !args.no_compress,
         lab_one_shot: args.lab_one_shot,
@@ -139,7 +244,13 @@ fn build(args: BuildArgs) -> Result<()> {
     if let Some(warning) = &result.receipt.warning {
         println!("WARNING: {warning}");
     }
-    println!("candidate: {}", result.receipt.candidate);
+    if let Some(exp) = &result.receipt.experimental_warning {
+        println!("NOTE: {exp}");
+    }
+    println!(
+        "candidate: {} (profile={}, target={})",
+        result.receipt.candidate, result.receipt.profile, result.receipt.target
+    );
     for output in &result.receipt.outputs {
         println!(
             "  {}  {} ({} bytes)",
@@ -162,12 +273,14 @@ fn file_sha256(path: &Path) -> Result<(String, u64)> {
 }
 
 fn verify_cmd(args: VerifyArgs) -> Result<()> {
+    let expect_target = parse_target_opt(args.arch.as_deref())?;
     let name = args
         .image
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
     let mut extra = Vec::new();
+    let mut loaded_manifest: Option<ReleaseManifest> = None;
     if args.release_manifest.is_some() || args.sidecar.is_some() {
         let (sha, size) = file_sha256(&args.image)?;
         if let Some(path) = &args.sidecar {
@@ -181,6 +294,8 @@ fn verify_cmd(args: VerifyArgs) -> Result<()> {
         if let Some(path) = &args.release_manifest {
             let manifest: ReleaseManifest = serde_json::from_slice(&std::fs::read(path)?)
                 .context("release manifest does not parse as sbm-common ReleaseManifest")?;
+            metadata::validate_release_manifest(&manifest)
+                .with_context(|| format!("invalid release manifest {}", path.display()))?;
             let media = manifest
                 .media
                 .iter()
@@ -189,10 +304,21 @@ fn verify_cmd(args: VerifyArgs) -> Result<()> {
             if media.sha256 != sha || media.size_bytes != size {
                 bail!("{name} differs from the release manifest entry");
             }
+            if let Some(expected) = expect_target
+                && media.architectures.as_slice() != expected.arches()
+            {
+                bail!(
+                    "{name} in release manifest covers {:?}, expected {:?}",
+                    media.architectures,
+                    expected.arches()
+                );
+            }
             extra.push(format!(
-                "release manifest {}: {name} sha256 and size match",
-                manifest.release_version
+                "release manifest {}: {name} sha256, size and schema verified ({} artifacts)",
+                manifest.release_version,
+                manifest.artifacts.len()
             ));
+            loaded_manifest = Some(manifest);
         }
     }
     if name.ends_with(".zst") {
@@ -216,10 +342,67 @@ fn verify_cmd(args: VerifyArgs) -> Result<()> {
         &args.image,
         &VerifyOptions {
             expect_fixture,
+            expect_target,
             expect_lab: args.lab,
             skip_verity: args.quick,
         },
     )?;
+
+    // Cross-check the release manifest's `artifacts` against the actual EFI binaries inside the image.
+    if let Some(manifest) = &loaded_manifest {
+        let actual_arches: Vec<CpuArch> = report
+            .arches
+            .iter()
+            .filter_map(|a| parse_arch(&a.arch))
+            .collect();
+        if let Some(entry) = manifest.media.iter().find(|m| m.filename == name)
+            && entry.architectures != actual_arches
+        {
+            bail!(
+                "release manifest declares architectures {:?} for {name}, but image contains {:?}",
+                entry.architectures,
+                actual_arches
+            );
+        }
+        for a in &report.arches {
+            let arch = parse_arch(&a.arch)
+                .with_context(|| format!("unexpected architecture {}", a.arch))?;
+            let uefi = manifest
+                .artifacts
+                .iter()
+                .find(|art| art.component == ComponentKind::SbmUefi && art.arch == arch)
+                .with_context(|| {
+                    format!("release manifest missing sbm-uefi artifact for {}", a.arch)
+                })?;
+            if uefi.sha256 != a.menu_sha256 {
+                bail!(
+                    "release manifest sbm-uefi digest for {} differs from image",
+                    a.arch
+                );
+            }
+            let uki = manifest
+                .artifacts
+                .iter()
+                .find(|art| art.component == ComponentKind::SbmCoreUki && art.arch == arch)
+                .with_context(|| {
+                    format!(
+                        "release manifest missing sbm-core-uki artifact for {}",
+                        a.arch
+                    )
+                })?;
+            if uki.sha256 != a.uki_sha256 {
+                bail!(
+                    "release manifest sbm-core-uki digest for {} differs from image",
+                    a.arch
+                );
+            }
+        }
+        extra.push(format!(
+            "release manifest: all {} embedded EFI artifact digest(s) match image",
+            report.arches.len() * 2
+        ));
+    }
+
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
@@ -227,9 +410,12 @@ fn verify_cmd(args: VerifyArgs) -> Result<()> {
     if report.fixture {
         println!("WARNING: {}", metadata::FIXTURE_WARNING);
     }
+    if report.experimental {
+        println!("NOTE: {}", metadata::EXPERIMENTAL_DUALARCH_WARNING);
+    }
     println!(
-        "candidate: {} ({} bytes)",
-        report.candidate, report.image_bytes
+        "candidate: {} (profile={}, target={}, {} bytes)",
+        report.candidate, report.profile, report.target, report.image_bytes
     );
     for check in report.checks.iter().chain(extra.iter()) {
         println!("ok  {check}");
@@ -347,20 +533,34 @@ fn check_core(arch: &str, image: &Path, fixture: bool) -> Result<()> {
         version: "unpinned".into(),
         fixture,
         note: None,
+        package_manifest: None,
+        package_manifest_sha256: None,
+        package_licenses: None,
+        package_licenses_sha256: None,
+        signature_bundle_url: None,
     };
     let core = sbm_media::core_input::load_core(image, &locked, arch)?;
     println!("{}", serde_json::to_string_pretty(&core.summary)?);
     Ok(())
 }
 
-fn check_lock(lock_path: &Path) -> Result<()> {
+fn check_lock(lock_path: &Path, arch_arg: Option<&str>) -> Result<()> {
     let (lock, lock_sha) = lock::load(lock_path)?;
+    let target = parse_target_opt(arch_arg)?;
+    let inputs = match target {
+        Some(t) => lock.inputs_for(t)?,
+        None => lock.inputs(),
+    };
     println!("lock {} sha256 {lock_sha}", lock_path.display());
-    if lock.is_fixture() {
+    if let Some(t) = target {
+        println!("target: {}", t.slug());
+    }
+    let is_fixture = target.map_or_else(|| lock.is_fixture(), |t| lock.is_fixture_for(t));
+    if is_fixture {
         println!("WARNING: this lock pins fixture inputs");
     }
     let mut bad = 0;
-    for (role, arch, input) in lock.inputs() {
+    for (role, arch, input) in inputs {
         let path = lock::resolve(lock_path, input);
         match file_sha256(&path) {
             Ok((sha, size)) if sha == input.sha256 => println!(
@@ -381,6 +581,41 @@ fn check_lock(lock_path: &Path) -> Result<()> {
             Err(e) => {
                 bad += 1;
                 println!("FAIL {role}.{} {e}", lock::arch_name(arch));
+            }
+        }
+        for (kind, rel, expected) in [
+            (
+                "package_manifest",
+                input.package_manifest.as_deref(),
+                input.package_manifest_sha256.as_deref(),
+            ),
+            (
+                "package_licenses",
+                input.package_licenses.as_deref(),
+                input.package_licenses_sha256.as_deref(),
+            ),
+        ] {
+            if let (Some(rel), Some(expected)) = (rel, expected) {
+                let p = lock::resolve_relative(lock_path, rel);
+                match file_sha256(&p) {
+                    Ok((sha, size)) if sha == expected => println!(
+                        "ok   {role}.{}.{kind} {} ({size} bytes)",
+                        lock::arch_name(arch),
+                        p.display()
+                    ),
+                    Ok((sha, _)) => {
+                        bad += 1;
+                        println!(
+                            "FAIL {role}.{}.{kind} {} has {sha}, lock pins {expected}",
+                            lock::arch_name(arch),
+                            p.display()
+                        );
+                    }
+                    Err(e) => {
+                        bad += 1;
+                        println!("FAIL {role}.{}.{kind} {e}", lock::arch_name(arch));
+                    }
+                }
             }
         }
     }

@@ -5,9 +5,16 @@
 # clean committed smart-boot-menu/sbm-core 50316131251bf10fda467fddccc70931978bdc21
 # (dm-verity verified, EROFS root, labwc + Iced sbm-ui + GParted via XWayland,
 # automatic tiny-skia fallback when wgpu lacks float16 shader capability).
+#
+# Recommended targets (ADR-009 amendment):
+#   --arch x86_64    (primary recommended x86_64 UEFI medium)
+#   --arch aarch64   (primary recommended generic aarch64 UEFI medium)
+# Optional experimental target:
+#   --arch dualarch  (non-gating universal dual-architecture medium)
 schema = "sbm-install.media-lock.v1"
 release_version = "0.0.1"
 channel = "beta"
+profile = "offline-full"
 source_date_epoch = 1795651200
 sbm_common_revision = "b3c77141504be71bfad6602d8df628f84f704c7b"
 
@@ -17,7 +24,7 @@ sha256 = "40f55d0f1c864d6c813e428b049b68b0f1332f037413e80243a31d3c4c4c06cb"
 source = "smart-boot-menu/sbm-uefi"
 revision = "653012f4b3bf0351b23aede6001ca4ca1879a0af"
 version = "0.1.0"
-note = "artifacts/sbm-x86_64.efi at 653012f4b3bf0351b23aede6001ca4ca1879a0af (preserves embedded UKI cmdline, streams UKI hash up to 2 GiB)"
+note = "artifacts/sbm-x86_64.efi at 653012f4b3bf0351b23aede6001ca4ca1879a0af (pending Agent 15 final UEFI update)"
 
 [menu.aarch64]
 path = "../build/inputs-0.0.1/sbm-uefi-aarch64.efi"
@@ -25,7 +32,7 @@ sha256 = "4a371d288ba6f7490b163d6892b64e46edbf12479b0d5b93008eabae290991f7"
 source = "smart-boot-menu/sbm-uefi"
 revision = "653012f4b3bf0351b23aede6001ca4ca1879a0af"
 version = "0.1.0"
-note = "artifacts/sbm-aarch64.efi at 653012f4b3bf0351b23aede6001ca4ca1879a0af (preserves embedded UKI cmdline, streams UKI hash up to 2 GiB)"
+note = "artifacts/sbm-aarch64.efi at 653012f4b3bf0351b23aede6001ca4ca1879a0af (pending Agent 15 final UEFI update)"
 
 [core.x86_64]
 path = "../build/inputs-0.0.1/sbm-core-x86-64.raw"
@@ -34,6 +41,8 @@ source = "smart-boot-menu/sbm-core"
 revision = "50316131251bf10fda467fddccc70931978bdc21"
 version = "0.1.0"
 fixture = false
+package_manifest = "../build/inputs-0.0.1/sbm-core-x86-64.manifest"
+package_manifest_sha256 = "d149b789ba901791330b6ce595af90e09e49abf89c2df50a8a16b08ba4b30133"
 note = "real mkosi sbm-core x86_64 disk image (Fedora 45, EROFS + dm-verity, labwc + Iced + GParted, 77.2 MiB UKI)"
 
 [core.aarch64]
@@ -43,4 +52,6 @@ source = "smart-boot-menu/sbm-core"
 revision = "50316131251bf10fda467fddccc70931978bdc21"
 version = "0.1.0"
 fixture = false
+package_manifest = "../build/inputs-0.0.1/sbm-core-arm64.manifest"
+package_manifest_sha256 = "fa0ff107734f1e62799323bfb2a7e201d2a63b283f47c2b8d0e2e2b95ef72210"
 note = "real mkosi sbm-core arm64 disk image (Fedora 45, EROFS + dm-verity, labwc + Iced + GParted, 71.1 MiB UKI)"

@@ -1,10 +1,12 @@
 //! End-to-end verification of an assembled medium.
 //!
 //! Used twice: on the staged bytes before a build is published, and by
-//! `sbm-install media verify` on any copy a tester downloads. It checks the
-//! structure the firmware, the menu and Core rely on, recomputes both
-//! dm-verity trees, and cross-checks every metadata document against the
-//! bytes it describes.
+//! `sbm-install media verify` on any copy a tester downloads. Supports both
+//! primary architecture-specific media (3 GPT partitions: ESP + native
+//! root/verity) and optional experimental dual-architecture media (5 GPT
+//! partitions), recomputes dm-verity trees, enforces architecture isolation
+//! on the ESP, and cross-checks every metadata document against the bytes
+//! it describes.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -18,10 +20,11 @@ use crate::erofs;
 use crate::error::{MediaError, Result};
 use crate::esp::{self, EspReport};
 use crate::gpt::{self, Gpt, MbrKind, types};
-use crate::io::sha256_hex;
+use crate::io::{MIB, sha256_hex};
 use crate::lock::{ARCHES, arch_name};
 use crate::metadata::{MEDIA_SCHEMA, MediaDescription, paths};
 use crate::pe;
+use crate::profile::MediaTarget;
 use crate::safety::open_regular_input;
 use crate::verity;
 
@@ -29,6 +32,8 @@ use crate::verity;
 pub struct VerifyOptions {
     /// Require the medium to be (or not be) a fixture candidate.
     pub expect_fixture: Option<bool>,
+    /// Require a specific target architecture set (`x86_64`, `aarch64`, or `dualarch`).
+    pub expect_target: Option<MediaTarget>,
     /// Allow a lab-only one-shot policy.
     pub expect_lab: bool,
     /// Skip the dm-verity recomputation (structure-only quick check).
@@ -53,6 +58,9 @@ pub struct ArchReport {
 pub struct VerifyReport {
     pub image_bytes: u64,
     pub candidate: String,
+    pub profile: String,
+    pub target: String,
+    pub experimental: bool,
     pub fixture: bool,
     pub gpt: Gpt,
     pub esp: EspReport,
@@ -74,6 +82,59 @@ fn read_esp_file(
         .ok_or_else(|| fail(format!("ESP is missing {path}")))
 }
 
+/// Detect the target architecture set strictly from the GPT partition sequence.
+fn detect_target_from_gpt(table: &Gpt) -> Result<MediaTarget> {
+    let actual: Vec<gpt::Guid> = table.partitions.iter().map(|p| p.type_guid).collect();
+    let x86 = [
+        types::esp(),
+        root_type(CpuArch::X86_64),
+        verity_type(CpuArch::X86_64),
+    ];
+    let arm = [
+        types::esp(),
+        root_type(CpuArch::Aarch64),
+        verity_type(CpuArch::Aarch64),
+    ];
+    let dual = [
+        types::esp(),
+        root_type(CpuArch::X86_64),
+        verity_type(CpuArch::X86_64),
+        root_type(CpuArch::Aarch64),
+        verity_type(CpuArch::Aarch64),
+    ];
+    let detected = if actual == x86 {
+        MediaTarget::X86_64
+    } else if actual == arm {
+        MediaTarget::Aarch64
+    } else if actual == dual {
+        MediaTarget::DualArch
+    } else {
+        let desc: Vec<String> = table
+            .partitions
+            .iter()
+            .map(|p| format!("#{} {}", p.number, p.type_name()))
+            .collect();
+        return Err(fail(format!(
+            "unexpected GPT partition layout ({} partitions: {}); expected 3 partitions (ESP + native root/verity) or 5 partitions (experimental dualarch)",
+            table.partitions.len(),
+            desc.join(", ")
+        )));
+    };
+    for (i, p) in table.partitions.iter().enumerate() {
+        if p.number != i as u32 + 1 {
+            return Err(fail(format!(
+                "partition slot {} has unexpected number {}",
+                i + 1,
+                p.number
+            )));
+        }
+        if p.first_lba % 2048 != 0 {
+            return Err(fail(format!("partition {} is not 1 MiB aligned", p.number)));
+        }
+    }
+    Ok(detected)
+}
+
 pub fn verify_image(path: &Path, opts: &VerifyOptions) -> Result<VerifyReport> {
     let input = open_regular_input(path)?;
     let image = &input.file;
@@ -86,34 +147,17 @@ pub fn verify_image(path: &Path, opts: &VerifyOptions) -> Result<VerifyReport> {
     if input.size % gpt::SECTOR != 0 || table.alternate_lba != table.total_sectors - 1 {
         return Err(fail("backup GPT is not at the end of the image"));
     }
-    let expected_types = [
-        types::esp(),
-        root_type(CpuArch::X86_64),
-        verity_type(CpuArch::X86_64),
-        root_type(CpuArch::Aarch64),
-        verity_type(CpuArch::Aarch64),
-    ];
-    if table.partitions.len() != expected_types.len() {
+    let detected = detect_target_from_gpt(&table)?;
+    if let Some(expected) = opts.expect_target
+        && expected != detected
+    {
         return Err(fail(format!(
-            "expected 5 partitions, found {}",
-            table.partitions.len()
+            "expected {} medium, found {} partition layout",
+            expected.slug(),
+            detected.slug()
         )));
     }
-    for (i, expected) in expected_types.iter().enumerate() {
-        let p = &table.partitions[i];
-        if p.number != i as u32 + 1 || p.type_guid != *expected {
-            return Err(fail(format!(
-                "partition {} is {} ({}), expected {}",
-                i + 1,
-                p.type_name(),
-                p.type_guid,
-                types::name(expected).unwrap_or("?")
-            )));
-        }
-        if p.first_lba % 2048 != 0 {
-            return Err(fail(format!("partition {} is not 1 MiB aligned", p.number)));
-        }
-    }
+    let target_arches = detected.arches();
     let mut guids = BTreeSet::new();
     guids.insert(table.disk_guid);
     for p in &table.partitions {
@@ -122,12 +166,27 @@ pub fn verify_image(path: &Path, opts: &VerifyOptions) -> Result<VerifyReport> {
         }
     }
     checks.push("gpt: protective MBR, both headers and entry arrays valid".into());
-    checks.push("gpt: ESP + root/verity pairs for x86_64 and aarch64, 1 MiB aligned".into());
+    checks.push(format!(
+        "gpt: {} layout ({} partitions: ESP + {} root/verity), 1 MiB aligned",
+        detected.slug(),
+        table.partitions.len(),
+        target_arches
+            .iter()
+            .map(|a| arch_name(*a))
+            .collect::<Vec<_>>()
+            .join(" + ")
+    ));
     checks.push("gpt: disk and partition GUIDs unique".into());
 
     let esp_part = &table.partitions[0];
-    if esp_part.size() < esp::MIN_ESP_BYTES {
-        return Err(fail("ESP smaller than 512 MiB"));
+    let min_esp = detected.min_esp_bytes();
+    if esp_part.size() < min_esp {
+        return Err(fail(format!(
+            "ESP is {} MiB, smaller than the {} MiB minimum for {} media",
+            esp_part.size() / MIB,
+            min_esp / MIB,
+            detected.slug()
+        )));
     }
     let esp_report = esp::read_report(image, esp_part.offset(), esp_part.size(), "ESP")?;
     if esp_report.fat_type != "FAT32" {
@@ -145,9 +204,31 @@ pub fn verify_image(path: &Path, opts: &VerifyOptions) -> Result<VerifyReport> {
     }
     checks.push(format!(
         "esp: FAT32, {} MiB, {} MiB free",
-        esp_part.size() / crate::io::MIB,
-        esp_report.free_bytes / crate::io::MIB
+        esp_part.size() / MIB,
+        esp_report.free_bytes / MIB
     ));
+
+    // Architecture isolation on the ESP: single-arch media MUST NOT carry
+    // foreign-architecture fallback loaders or recovery UKIs.
+    for foreign in ARCHES.iter().filter(|a| !target_arches.contains(a)) {
+        let foreign_menu = match foreign {
+            CpuArch::Aarch64 => paths::BOOT_AA64,
+            _ => paths::BOOT_X64,
+        };
+        if esp_report.file(foreign_menu).is_some() {
+            return Err(fail(format!(
+                "{} medium contains foreign-architecture loader {foreign_menu}",
+                detected.slug()
+            )));
+        }
+        let foreign_uki = slot_uki_path("slot-a", *foreign);
+        if esp_report.file(&foreign_uki).is_some() {
+            return Err(fail(format!(
+                "{} medium contains foreign-architecture UKI {foreign_uki}",
+                detected.slug()
+            )));
+        }
+    }
 
     // Recovery manifest and policy use the shared sbm-common types.
     let manifest_bytes = read_esp_file(image, esp_part, paths::RECOVERY_MANIFEST, 1 << 20)?;
@@ -158,10 +239,13 @@ pub fn verify_image(path: &Path, opts: &VerifyOptions) -> Result<VerifyReport> {
             "recovery manifest must be schema 1.0 with active_slot slot-a",
         ));
     }
-    if manifest.slots.len() != ARCHES.len() {
-        return Err(fail(
-            "recovery manifest must list one slot-a UKI per architecture",
-        ));
+    if manifest.slots.len() != target_arches.len() {
+        return Err(fail(format!(
+            "recovery manifest lists {} slot(s), expected {} for {} media",
+            manifest.slots.len(),
+            target_arches.len(),
+            detected.slug()
+        )));
     }
     let policy_bytes = read_esp_file(image, esp_part, paths::POLICY, 1 << 20)?;
     let policy: BootPolicy =
@@ -181,6 +265,30 @@ pub fn verify_image(path: &Path, opts: &VerifyOptions) -> Result<VerifyReport> {
         serde_json::from_slice(&media_bytes).map_err(|e| fail(format!("media.json: {e}")))?;
     if media.schema != MEDIA_SCHEMA {
         return Err(fail(format!("media.json schema {}", media.schema)));
+    }
+    if !media.target.is_empty() && media.target != detected.slug() {
+        return Err(fail(format!(
+            "media.json declares target {:?}, but GPT layout is {}",
+            media.target,
+            detected.slug()
+        )));
+    }
+    if !media.architectures.is_empty() {
+        let expected_names: Vec<String> = target_arches
+            .iter()
+            .map(|a| arch_name(*a).to_string())
+            .collect();
+        if media.architectures != expected_names {
+            return Err(fail(format!(
+                "media.json declares architectures {:?}, expected {:?}",
+                media.architectures, expected_names
+            )));
+        }
+    }
+    if detected.is_experimental() && !media.target.is_empty() && !media.experimental {
+        return Err(fail(
+            "dualarch media.json must be labelled experimental: true per ADR-009",
+        ));
     }
     let fixture = media.components.iter().any(|c| c.fixture);
     if fixture != media.warning.is_some() || fixture != media.candidate.starts_with("fixture") {
@@ -246,7 +354,7 @@ pub fn verify_image(path: &Path, opts: &VerifyOptions) -> Result<VerifyReport> {
     checks.push("esp: media.json matches every ESP file and partition digest".into());
 
     let mut arches = Vec::new();
-    for (i, arch) in ARCHES.iter().enumerate() {
+    for (i, arch) in target_arches.iter().enumerate() {
         let name = arch_name(*arch);
         let menu_path = match arch {
             CpuArch::Aarch64 => paths::BOOT_AA64,
@@ -334,6 +442,9 @@ pub fn verify_image(path: &Path, opts: &VerifyOptions) -> Result<VerifyReport> {
     Ok(VerifyReport {
         image_bytes: input.size,
         candidate: media.candidate.clone(),
+        profile: media.profile.clone(),
+        target: detected.slug().into(),
+        experimental: detected.is_experimental(),
         fixture,
         gpt: table,
         esp: esp_report,

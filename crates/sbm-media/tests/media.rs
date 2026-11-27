@@ -1,6 +1,8 @@
-//! End-to-end packer tests: build complete dual-architecture media from
-//! synthetic inputs, prove reproducibility, and prove that tampered inputs,
-//! tampered media and device paths are refused.
+//! End-to-end packer tests: build architecture-specific (`x86_64`, `aarch64`)
+//! and optional experimental dual-architecture media from synthetic inputs,
+//! prove reproducibility, complete release manifests, profile validation, and
+//! prove that tampered inputs, tampered media, architecture mismatches and
+//! device paths are refused.
 
 mod common;
 
@@ -10,13 +12,26 @@ use std::path::Path;
 use common::*;
 use sbm_media::MediaError;
 use sbm_media::core_input::{root_type, verity_type};
+use sbm_media::esp::{self, MIN_DUAL_ARCH_ESP_BYTES, MIN_SINGLE_ARCH_ESP_BYTES};
 use sbm_media::gpt::{self, Guid};
+use sbm_media::metadata::{RELEASE_MANIFEST_FILENAME, paths, validate_release_manifest};
+use sbm_media::profile::{DistributionProfile, MediaTarget};
 use sbm_media::verify::{VerifyOptions, verify_image};
-use sbm_types::CpuArch;
+use sbm_types::{ComponentKind, CpuArch, ReleaseManifest};
 
 fn verify_opts(fixture: bool) -> VerifyOptions {
     VerifyOptions {
         expect_fixture: Some(fixture),
+        expect_target: None,
+        expect_lab: false,
+        skip_verity: false,
+    }
+}
+
+fn verify_opts_target(fixture: bool, target: MediaTarget) -> VerifyOptions {
+    VerifyOptions {
+        expect_fixture: Some(fixture),
+        expect_target: Some(target),
         expect_lab: false,
         skip_verity: false,
     }
@@ -44,6 +59,269 @@ fn expect_err(world: &World, out: &str) -> MediaError {
 }
 
 #[test]
+fn single_arch_x86_64_and_aarch64_build_verify_and_are_reproducible() {
+    let world = World::new("single-arch");
+    for (target, expected_arch, expected_boot, forbidden_boot) in [
+        (
+            MediaTarget::X86_64,
+            CpuArch::X86_64,
+            paths::BOOT_X64,
+            paths::BOOT_AA64,
+        ),
+        (
+            MediaTarget::Aarch64,
+            CpuArch::Aarch64,
+            paths::BOOT_AA64,
+            paths::BOOT_X64,
+        ),
+    ] {
+        let slug = target.slug();
+        let mut a = world.options_for(&format!("{slug}-a"), Some(target));
+        a.compress = true;
+        let built_a = sbm_media::assemble::build(&a).expect("build a");
+        let mut b = world.options_for(&format!("{slug}-b"), Some(target));
+        b.compress = true;
+        sbm_media::assemble::build(&b).expect("build b");
+
+        // Canonical artifact naming.
+        assert_eq!(
+            built_a.raw.file_name().and_then(|n| n.to_str()),
+            Some(format!("sbm-0.0.1-uefi-{slug}-fixture.raw").as_str())
+        );
+        assert_eq!(
+            built_a
+                .release_manifest
+                .file_name()
+                .and_then(|n| n.to_str()),
+            Some(RELEASE_MANIFEST_FILENAME)
+        );
+
+        // Byte-for-byte determinism across all emitted files.
+        let names: Vec<String> = std::fs::read_dir(&a.out_dir)
+            .expect("out")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(names.len() >= 6, "{names:?}");
+        for name in &names {
+            assert_eq!(
+                file_sha(&a.out_dir.join(name)),
+                file_sha(&b.out_dir.join(name)),
+                "{slug}: {name} differs between two builds"
+            );
+        }
+
+        // Layout: 3 GPT partitions (ESP + native root + native verity), right-sized 256 MiB ESP.
+        let report = verify_image(&built_a.raw, &verify_opts_target(true, target)).expect("verify");
+        assert_eq!(report.target, slug);
+        assert_eq!(report.profile, "offline-full");
+        assert!(!report.experimental);
+        assert_eq!(report.gpt.partitions.len(), 3);
+        assert_eq!(report.arches.len(), 1);
+        assert_eq!(report.arches[0].arch, slug);
+        assert_eq!(report.gpt.partitions[0].size(), MIN_SINGLE_ARCH_ESP_BYTES);
+
+        // Architecture isolation on the ESP: no foreign boot loader or UKI.
+        let img = File::open(&built_a.raw).expect("open raw");
+        let esp_part = &report.gpt.partitions[0];
+        assert!(
+            esp::read_file(
+                &img,
+                esp_part.offset(),
+                esp_part.size(),
+                expected_boot,
+                8 * 1024 * 1024,
+                "ESP"
+            )
+            .expect("read expected boot")
+            .is_some()
+        );
+        assert!(
+            esp::read_file(
+                &img,
+                esp_part.offset(),
+                esp_part.size(),
+                forbidden_boot,
+                8 * 1024 * 1024,
+                "ESP"
+            )
+            .expect("read forbidden boot")
+            .is_none(),
+            "{slug} ESP must not contain {forbidden_boot}"
+        );
+
+        // Wrong --arch target expectation must fail closed.
+        let wrong_target = match target {
+            MediaTarget::X86_64 => MediaTarget::Aarch64,
+            _ => MediaTarget::X86_64,
+        };
+        assert!(
+            verify_image(&built_a.raw, &verify_opts_target(true, wrong_target)).is_err(),
+            "verifying {slug} image as {} must fail",
+            wrong_target.slug()
+        );
+        assert!(
+            verify_image(
+                &built_a.raw,
+                &verify_opts_target(true, MediaTarget::DualArch)
+            )
+            .is_err(),
+            "verifying {slug} image as dualarch must fail"
+        );
+
+        // Complete release-manifest.v1.json with populated artifacts and single-arch media records.
+        let manifest: ReleaseManifest = serde_json::from_slice(
+            &std::fs::read(&built_a.release_manifest).expect("read manifest"),
+        )
+        .expect("parse ReleaseManifest");
+        validate_release_manifest(&manifest).expect("manifest valid");
+        assert_eq!(manifest.schema_version, "1.1");
+        assert_eq!(manifest.media.len(), 2);
+        assert_eq!(manifest.media[0].architectures, vec![expected_arch]);
+        assert_eq!(manifest.media[0].sha256, file_sha(&built_a.raw));
+        assert_eq!(
+            manifest.media[1].sha256,
+            file_sha(built_a.zst.as_ref().expect("zst"))
+        );
+        assert_eq!(manifest.artifacts.len(), 2);
+        assert!(manifest.artifacts.iter().any(|a| {
+            a.component == ComponentKind::SbmUefi
+                && a.arch == expected_arch
+                && a.sha256 == report.arches[0].menu_sha256
+                && a.sbat_generation == Some(1)
+        }));
+        assert!(manifest.artifacts.iter().any(|a| {
+            a.component == ComponentKind::SbmCoreUki
+                && a.arch == expected_arch
+                && a.sha256 == report.arches[0].uki_sha256
+        }));
+
+        // Build receipt metadata: toolchain, trust boundary, commands, no host path leaks.
+        assert_eq!(built_a.receipt.target, slug);
+        assert_eq!(built_a.receipt.profile, "offline-full");
+        assert!(!built_a.receipt.experimental);
+        assert!(!built_a.receipt.tool.rustc_version.is_empty());
+        assert!(!built_a.receipt.tool.build_target.is_empty());
+        assert!(
+            !built_a
+                .receipt
+                .trust_boundary
+                .as_ref()
+                .expect("trust boundary")
+                .secure_boot_production_claimed
+        );
+        assert!(
+            built_a
+                .receipt
+                .commands
+                .as_ref()
+                .expect("commands")
+                .verify
+                .contains(RELEASE_MANIFEST_FILENAME)
+        );
+        let receipt_text = std::fs::read_to_string(&built_a.receipt_path).expect("receipt");
+        assert!(
+            !receipt_text.contains(world.dir.path().to_string_lossy().as_ref()),
+            "receipt leaks host paths"
+        );
+    }
+}
+
+#[test]
+fn single_arch_lockfile_resolves_default_and_rejects_missing_arch() {
+    let world = World::new_single_arch("single-lock", CpuArch::Aarch64);
+
+    // Omitting --arch resolves directly to the only architecture present in the lock.
+    let built =
+        sbm_media::assemble::build(&world.options_for("out-default", None)).expect("build default");
+    assert_eq!(built.target, MediaTarget::Aarch64);
+    let report =
+        verify_image(&built.raw, &verify_opts_target(true, MediaTarget::Aarch64)).expect("verify");
+    assert_eq!(report.arches.len(), 1);
+    assert_eq!(report.arches[0].arch, "aarch64");
+
+    // Requesting missing architecture or dualarch fails closed without partial files.
+    let err_x86 = world
+        .build_for("out-x86", MediaTarget::X86_64)
+        .expect_err("x86_64 must fail on aarch64-only lock");
+    assert!(err_x86.to_string().contains("x86_64"), "{err_x86}");
+    let err_dual = world
+        .build_for("out-dual", MediaTarget::DualArch)
+        .expect_err("dualarch must fail on aarch64-only lock");
+    assert!(err_dual.to_string().contains("x86_64"), "{err_dual}");
+}
+
+#[test]
+fn deferred_adr012_profiles_fail_closed() {
+    let world = World::new_single_arch("profiles", CpuArch::X86_64);
+    for profile in [
+        DistributionProfile::EfiOnly,
+        DistributionProfile::NetOnDemand,
+        DistributionProfile::CachedUsb,
+        DistributionProfile::CachedSsd,
+        DistributionProfile::RamOnly,
+        DistributionProfile::ModularCustom,
+    ] {
+        let mut opts = world.options_for(
+            &format!("out-{}", profile.as_str()),
+            Some(MediaTarget::X86_64),
+        );
+        opts.profile = profile;
+        let err = sbm_media::assemble::build(&opts).expect_err("deferred profile must fail");
+        assert!(
+            err.to_string().contains("ADR-012") && err.to_string().contains("offline-full"),
+            "{profile:?}: {err}"
+        );
+        assert!(!opts.out_dir.exists(), "deferred profile left output dir");
+    }
+}
+
+#[test]
+fn package_provenance_is_recorded_and_tampering_is_rejected() {
+    let mut world = World::new_single_arch("pkg-prov", CpuArch::X86_64);
+    std::fs::write(
+        world.path("core-x86_64.manifest"),
+        r#"{"config":{"distribution":"fedora","release":"43","architecture":"x86-64"},"packages":[{"name":"systemd"},{"name":"kernel"}]}"#,
+    )
+    .expect("manifest");
+    std::fs::write(
+        world.path("core-x86_64.licenses.tsv"),
+        "systemd\t257\tx86_64\tLGPL-2.1\nkernel\t6.14\tx86_64\tGPL-2.0\n",
+    )
+    .expect("licenses");
+    {
+        let entry = world.entries.get_mut("core.x86_64").expect("core entry");
+        entry.package_manifest = Some("core-x86_64.manifest".into());
+        entry.package_licenses = Some("core-x86_64.licenses.tsv".into());
+    }
+    world.write_lock();
+
+    let built = world
+        .build_for("out-ok", MediaTarget::X86_64)
+        .expect("build with provenance");
+    let core_rec = built
+        .receipt
+        .components
+        .iter()
+        .find(|c| c.role == "core")
+        .expect("core component");
+    let prov = core_rec
+        .package_provenance
+        .as_ref()
+        .expect("package provenance");
+    assert_eq!(prov.distribution.as_deref(), Some("fedora"));
+    assert_eq!(prov.release.as_deref(), Some("43"));
+    assert_eq!(prov.package_count, Some(2));
+    assert_eq!(prov.license_entry_count, Some(2));
+
+    // Tampering with the pinned mkosi manifest must fail digest verification.
+    flip_byte(&world.path("core-x86_64.manifest"), 10);
+    let err = world
+        .build_for("out-tampered", MediaTarget::X86_64)
+        .expect_err("tampered package manifest must fail");
+    assert!(matches!(err, MediaError::Digest { .. }), "{err}");
+}
+
+#[test]
 fn builds_verifies_and_is_reproducible() {
     let world = World::new("repro");
     let mut a = world.options("out-a");
@@ -66,8 +344,13 @@ fn builds_verifies_and_is_reproducible() {
         );
     }
 
-    let report = verify_image(&built.raw, &verify_opts(true)).expect("verify");
+    let report =
+        verify_image(&built.raw, &verify_opts_target(true, MediaTarget::DualArch)).expect("verify");
     assert!(report.fixture);
+    assert!(report.experimental);
+    assert_eq!(report.target, "dualarch");
+    assert_eq!(report.gpt.partitions.len(), 5);
+    assert_eq!(report.gpt.partitions[0].size(), MIN_DUAL_ARCH_ESP_BYTES);
     assert_eq!(report.arches.len(), 2);
     assert!(report.arches.iter().all(|a| a.verity_recomputed));
     assert!(
@@ -75,26 +358,31 @@ fn builds_verifies_and_is_reproducible() {
         "fixture media must not verify as a release"
     );
 
-    let manifest: serde_json::Value =
+    let manifest: ReleaseManifest =
         serde_json::from_slice(&std::fs::read(&built.release_manifest).expect("manifest"))
             .expect("json");
-    assert_eq!(manifest["schema_version"], "1.1");
-    let media = manifest["media"].as_array().expect("media");
-    assert_eq!(media.len(), 2);
-    assert_eq!(media[0]["sha256"], file_sha(&built.raw));
+    validate_release_manifest(&manifest).expect("valid dualarch manifest");
+    assert_eq!(manifest.schema_version, "1.1");
+    assert_eq!(manifest.media.len(), 2);
+    assert_eq!(manifest.media[0].sha256, file_sha(&built.raw));
     assert_eq!(
-        media[1]["sha256"],
+        manifest.media[1].sha256,
         file_sha(built.zst.as_ref().expect("zst"))
     );
     assert_eq!(
-        media[0]["architectures"],
-        serde_json::json!(["x86_64", "aarch64"])
+        manifest.media[0].architectures,
+        vec![CpuArch::X86_64, CpuArch::Aarch64]
     );
+    assert_eq!(manifest.artifacts.len(), 4);
 
     let receipt = std::fs::read_to_string(&built.receipt_path).expect("receipt");
     assert!(
         receipt.contains("FIXTURE"),
         "fixture receipts must carry the warning"
+    );
+    assert!(
+        receipt.contains("EXPERIMENTAL"),
+        "experimental dualarch receipts must carry the experimental warning"
     );
     assert!(
         !receipt.contains(world.dir.path().to_string_lossy().as_ref()),

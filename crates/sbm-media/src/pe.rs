@@ -1,11 +1,13 @@
 //! Minimal PE32+ reader for EFI applications and Unified Kernel Images.
 //!
 //! Only what the packer must prove is parsed: machine, subsystem, NX flag,
-//! section table and the bytes of named sections. A section appender exists
-//! solely to build clearly labelled fixture UKIs for tests.
+//! Authenticode directory presence (never treated as production Secure Boot
+//! trust), `.sbat` CSV metadata, section table and the bytes of named
+//! sections. A section appender exists solely to build clearly labelled
+//! fixture UKIs for tests.
 
 use sbm_types::CpuArch;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::{MediaError, Result};
 
@@ -20,6 +22,141 @@ pub fn machine_for(arch: CpuArch) -> Option<u16> {
         CpuArch::X86_64 => Some(MACHINE_X86_64),
         CpuArch::Aarch64 => Some(MACHINE_AARCH64),
         _ => None,
+    }
+}
+
+/// One CSV row from a PE `.sbat` section (`component,generation,...`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SbatEntry {
+    pub component: String,
+    pub generation: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub vendor_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub vendor_package_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub vendor_version: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub vendor_url: String,
+}
+
+/// Parsed `.sbat` section contents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SbatInfo {
+    pub entries: Vec<SbatEntry>,
+}
+
+impl SbatInfo {
+    /// Generation of a specific SBAT component (case-sensitive per SBAT spec).
+    pub fn component_generation(&self, component: &str) -> Option<u32> {
+        self.entries
+            .iter()
+            .find(|e| e.component == component)
+            .map(|e| e.generation)
+    }
+
+    /// Select the primary generation for manifest recording, checking
+    /// `preferred` component names in order, then falling back to the first
+    /// non-`sbat` component, and finally `sbat` itself.
+    pub fn effective_generation(&self, preferred: &[&str]) -> Option<u32> {
+        for name in preferred {
+            if let Some(generation) = self.component_generation(name) {
+                return Some(generation);
+            }
+        }
+        self.entries
+            .iter()
+            .find(|e| e.component != "sbat")
+            .or_else(|| self.entries.first())
+            .map(|e| e.generation)
+    }
+}
+
+/// Parse a `.sbat` CSV section. Fails closed on non-UTF-8 text, empty
+/// sections, malformed CSV lines, or non-numeric generations.
+pub fn parse_sbat(raw: &[u8], what: &str) -> Result<SbatInfo> {
+    let trimmed = raw.split(|b| *b == 0).next().unwrap_or(raw);
+    let text = std::str::from_utf8(trimmed)
+        .map_err(|_| pe_err(what, ".sbat section is not valid UTF-8"))?;
+    let mut entries = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = line.split(',').collect();
+        if cols.len() < 2 {
+            return Err(pe_err(
+                what,
+                format!(".sbat line {} has fewer than 2 CSV columns", idx + 1),
+            ));
+        }
+        let component = cols[0].trim();
+        if component.is_empty() {
+            return Err(pe_err(
+                what,
+                format!(".sbat line {} has an empty component name", idx + 1),
+            ));
+        }
+        let generation: u32 = cols[1].trim().parse().map_err(|_| {
+            pe_err(
+                what,
+                format!(
+                    ".sbat line {} ({component}) has non-numeric generation {:?}",
+                    idx + 1,
+                    cols[1].trim()
+                ),
+            )
+        })?;
+        entries.push(SbatEntry {
+            component: component.to_string(),
+            generation,
+            vendor_name: cols
+                .get(2)
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default(),
+            vendor_package_name: cols
+                .get(3)
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default(),
+            vendor_version: cols
+                .get(4)
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default(),
+            vendor_url: cols
+                .get(5)
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default(),
+        });
+    }
+    if entries.is_empty() {
+        return Err(pe_err(what, ".sbat section has no entries"));
+    }
+    Ok(SbatInfo { entries })
+}
+
+/// Conservative Secure Boot trust classification derived from static PE
+/// inspection alone.
+///
+/// Static inspection of the PE Certificate Table can ONLY distinguish
+/// "no Authenticode table" from "some unverified Authenticode bytes are
+/// present"; it NEVER proves production Secure Boot trust.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SecureBootTrust {
+    /// No PE Authenticode certificate table is present.
+    Unsigned,
+    /// A PE Authenticode directory is present, but its certificate chain is
+    /// not validated for production Secure Boot trust by this tool.
+    UnverifiedSignaturePresent,
+}
+
+impl SecureBootTrust {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unsigned => "unsigned",
+            Self::UnverifiedSignaturePresent => "unverified-signature-present",
+        }
     }
 }
 
@@ -38,6 +175,8 @@ pub struct PeInfo {
     pub machine: u16,
     pub subsystem: u16,
     pub nx_compat: bool,
+    /// True if the PE security data directory has a non-zero size. This does
+    /// NOT prove production Secure Boot trust (see [`Self::secure_boot_trust`]).
     pub signed: bool,
     pub sections: Vec<Section>,
 }
@@ -174,6 +313,24 @@ impl PeInfo {
         } as usize;
         data.get(s.raw_offset as usize..s.raw_offset as usize + len)
     }
+
+    /// Parse the `.sbat` section if present.
+    pub fn parse_sbat(&self, data: &[u8], what: &str) -> Result<Option<SbatInfo>> {
+        match self.section_bytes(data, ".sbat") {
+            Some(bytes) => Ok(Some(parse_sbat(bytes, what)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Conservative Secure Boot trust status (never claims production trust
+    /// from PE signature presence alone).
+    pub fn secure_boot_trust(&self) -> SecureBootTrust {
+        if self.signed {
+            SecureBootTrust::UnverifiedSignaturePresent
+        } else {
+            SecureBootTrust::Unsigned
+        }
+    }
 }
 
 /// Require an EFI application for the given architecture.
@@ -208,6 +365,8 @@ pub struct UkiInfo {
     pub roothash: String,
     pub os_release: Vec<(String, String)>,
     pub has_sbat: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sbat: Option<SbatInfo>,
     pub linux_size: u64,
     pub initrd_size: u64,
     pub sections: Vec<String>,
@@ -219,6 +378,14 @@ impl UkiInfo {
             .iter()
             .find(|(k, _)| k == key)
             .map(|(_, v)| v.as_str())
+    }
+
+    pub fn secure_boot_trust(&self) -> SecureBootTrust {
+        if self.signed {
+            SecureBootTrust::UnverifiedSignaturePresent
+        } else {
+            SecureBootTrust::Unsigned
+        }
     }
 }
 
@@ -236,7 +403,7 @@ fn parse_os_release(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Validate a UKI for `arch` and extract its embedded root hash.
+/// Validate a UKI for `arch` and extract its embedded root hash and `.sbat`.
 pub fn inspect_uki(data: &[u8], arch: CpuArch, what: &str) -> Result<UkiInfo> {
     let info = require_efi_app(data, arch, what)?;
     for required in [".linux", ".cmdline", ".osrel"] {
@@ -274,6 +441,7 @@ pub fn inspect_uki(data: &[u8], arch: CpuArch, what: &str) -> Result<UkiInfo> {
     }
     let osrel = info.section_bytes(data, ".osrel").unwrap_or_default();
     let os_release = parse_os_release(&String::from_utf8_lossy(osrel));
+    let sbat = info.parse_sbat(data, what)?;
     let size_of = |name: &str| info.section(name).map_or(0, |s| u64::from(s.virtual_size));
     Ok(UkiInfo {
         machine: info.machine,
@@ -282,7 +450,8 @@ pub fn inspect_uki(data: &[u8], arch: CpuArch, what: &str) -> Result<UkiInfo> {
         cmdline,
         roothash,
         os_release,
-        has_sbat: info.has_section(".sbat"),
+        has_sbat: sbat.is_some(),
+        sbat,
         linux_size: size_of(".linux"),
         initrd_size: size_of(".initrd"),
         sections: info.sections.iter().map(|s| s.name.clone()).collect(),
@@ -391,6 +560,40 @@ pub(crate) mod tests {
         not_efi[0x98 + 68] = 3;
         assert!(require_efi_app(&not_efi, CpuArch::X86_64, "x").is_err());
         assert!(parse(b"MZ", "x").is_err());
+    }
+
+    #[test]
+    fn parses_real_format_sbat_and_rejects_malformed() {
+        let menu_sbat = b"sbat,1,SBAT Version,sbat,1,https://github.com/rhboot/shim/blob/main/SBAT.md\nsbm,2,Smart Boot Menu,sbm,2,https://github.com/smart-boot-menu/sbm-uefi\n\0";
+        let info = parse_sbat(menu_sbat, "menu").expect("parse menu sbat");
+        assert_eq!(info.entries.len(), 2);
+        assert_eq!(info.component_generation("sbm"), Some(2));
+        assert_eq!(info.effective_generation(&["sbm"]), Some(2));
+
+        let uki_sbat = b"sbat,1,SBAT Version,sbat,1,https://github.com/rhboot/shim/blob/main/SBAT.md\nsystemd-stub,1,The systemd Developers,systemd,262,https://systemd.io/\nuki,3,UKI,uki,3,https://uapi-group.org/\n";
+        let uki = parse_sbat(uki_sbat, "uki").expect("parse uki sbat");
+        assert_eq!(uki.effective_generation(&["uki", "systemd-stub"]), Some(3));
+
+        assert!(parse_sbat(b"", "empty").is_err());
+        assert!(parse_sbat(b"sbm,not-a-number,Vendor\n", "bad-gen").is_err());
+        assert!(parse_sbat(b"singlecolumn\n", "bad-cols").is_err());
+    }
+
+    #[test]
+    fn signature_presence_never_claims_production_trust() {
+        let mut x86 = synthetic_efi(MACHINE_X86_64);
+        let unsigned = parse(&x86, "unsigned").expect("parse");
+        assert_eq!(unsigned.secure_boot_trust(), SecureBootTrust::Unsigned);
+
+        // Set non-zero PE Certificate Table size in DataDirectory[4].
+        let cert_size_off = 0x98 + 112 + 4 * 8 + 4;
+        x86[cert_size_off..cert_size_off + 4].copy_from_slice(&64u32.to_le_bytes());
+        let signed = parse(&x86, "signed").expect("parse");
+        assert!(signed.signed);
+        assert_eq!(
+            signed.secure_boot_trust(),
+            SecureBootTrust::UnverifiedSignaturePresent
+        );
     }
 
     #[test]

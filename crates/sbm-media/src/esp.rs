@@ -17,7 +17,18 @@ use crate::error::{MediaError, Result};
 use crate::io::{MIB, Slice, sha256_hex};
 
 pub const CLUSTER: u32 = 4096;
-pub const MIN_ESP_BYTES: u64 = 512 * MIB;
+/// Cluster size for 256..260 MiB FAT32 volumes so data cluster count stays well
+/// above Microsoft FATGEN103's 65,525-cluster FAT32 minimum (~130k clusters at 256 MiB).
+pub const COMPACT_FAT32_CLUSTER: u32 = 2048;
+/// Threshold at which 4 KiB clusters exceed the 65,525-cluster FAT32 minimum.
+pub const FAT32_4K_CLUSTER_MIN_BYTES: u64 = 260 * MIB;
+/// Minimum ESP size for architecture-specific media (Spec 03 §9).
+pub const MIN_SINGLE_ARCH_ESP_BYTES: u64 = 256 * MIB;
+/// Minimum ESP size for optional experimental dual-architecture media (Spec 03 §9).
+pub const MIN_DUAL_ARCH_ESP_BYTES: u64 = 512 * MIB;
+/// Legacy default minimum ESP size (512 MiB, dual-architecture floor).
+pub const MIN_ESP_BYTES: u64 = MIN_DUAL_ARCH_ESP_BYTES;
+/// Mandatory free space on every assembled ESP after writing payload + manifests.
 pub const MIN_FREE_BYTES: u64 = 64 * MIB;
 
 #[derive(Debug)]
@@ -140,15 +151,21 @@ impl EspContents {
     }
 }
 
-/// ESP size: at least 512 MiB and at least 64 MiB free after the payload
-/// plus FAT overhead, rounded to whole MiB.
+/// ESP size: at least `min_esp_bytes` and at least [`MIN_FREE_BYTES`] free
+/// after the payload plus FAT32 metadata overhead, rounded to whole MiB.
+pub fn esp_size_for_min(payload: u64, file_count: usize, min_esp_bytes: u64) -> u64 {
+    let cluster = u64::from(cluster_size_for(min_esp_bytes));
+    let clusters = |n: u64| n.div_ceil(cluster) * cluster;
+    let data = clusters(payload) + file_count as u64 * cluster;
+    // Two FAT32 tables (4 bytes/cluster each), reserved sectors, and root/subdirectories.
+    let needed = data + MIN_FREE_BYTES + 4 * MIB;
+    let with_fat = needed + 2 * (needed / cluster) * 4;
+    crate::io::align_up(with_fat.max(min_esp_bytes), MIB)
+}
+
+/// ESP size using the dual-architecture 512 MiB floor.
 pub fn esp_size_for(payload: u64, file_count: usize) -> u64 {
-    let clusters = |n: u64| n.div_ceil(u64::from(CLUSTER)) * u64::from(CLUSTER);
-    let data = clusters(payload) + file_count as u64 * u64::from(CLUSTER);
-    // Two FATs of 4 bytes per cluster, reserved sectors and directories.
-    let needed = data + MIN_FREE_BYTES + 16 * MIB;
-    let with_fat = needed + 2 * (needed / u64::from(CLUSTER)) * 4;
-    crate::io::align_up(with_fat.max(MIN_ESP_BYTES), MIB)
+    esp_size_for_min(payload, file_count, MIN_ESP_BYTES)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -178,6 +195,19 @@ impl EspReport {
     }
 }
 
+/// Choose a deterministic FAT32 cluster size for a volume of `len` bytes.
+///
+/// Volumes `>= 260 MiB` use 4 KiB clusters (`>= 66,000` clusters); 256 MiB
+/// architecture-specific ESPs use 2 KiB clusters (`~130,000` clusters) so the
+/// volume is unambiguously FAT32 per Microsoft FATGEN103 (`>= 65,525` clusters).
+pub fn cluster_size_for(len: u64) -> u32 {
+    if len >= FAT32_4K_CLUSTER_MIN_BYTES {
+        CLUSTER
+    } else {
+        COMPACT_FAT32_CLUSTER
+    }
+}
+
 /// Format `len` bytes at `offset` of `image` as FAT32 and write `contents`.
 pub fn build(
     image: &File,
@@ -193,7 +223,7 @@ pub fn build(
         offset,
         len,
         FatType::Fat32,
-        CLUSTER,
+        cluster_size_for(len),
         volume_id,
         label,
         unix_time,
@@ -420,14 +450,20 @@ mod tests {
     #[test]
     fn sizing_keeps_minimum_and_headroom() {
         assert_eq!(esp_size_for(10 * MIB, 6), MIN_ESP_BYTES);
-        let big = esp_size_for(600 * MIB, 6);
-        assert!(big >= 600 * MIB + MIN_FREE_BYTES);
+        assert_eq!(
+            esp_size_for_min(78 * MIB, 5, MIN_SINGLE_ARCH_ESP_BYTES),
+            MIN_SINGLE_ARCH_ESP_BYTES
+        );
+        let big = esp_size_for_min(220 * MIB, 5, MIN_SINGLE_ARCH_ESP_BYTES);
+        assert!(big >= 220 * MIB + MIN_FREE_BYTES);
         assert_eq!(big % MIB, 0);
+        let huge = esp_size_for(600 * MIB, 6);
+        assert!(huge >= 600 * MIB + MIN_FREE_BYTES);
+        assert_eq!(huge % MIB, 0);
     }
 
-    fn build_once(contents: &EspContents) -> (String, EspReport) {
+    fn build_once(contents: &EspContents, len: u64) -> (String, EspReport) {
         let file = crate::scratch::file();
-        let len = MIN_ESP_BYTES;
         file.set_len(len).expect("len");
         let report =
             build(&file, 0, len, 0x5342_4D31, "SBM", 1_795_651_200, contents).expect("build");
@@ -443,8 +479,8 @@ mod tests {
             vec![2u8; 70_000],
         );
         contents.add_dir("EFI/sbm/state");
-        let (a, report) = build_once(&contents);
-        let (b, _) = build_once(&contents);
+        let (a, report) = build_once(&contents, MIN_SINGLE_ARCH_ESP_BYTES);
+        let (b, _) = build_once(&contents, MIN_SINGLE_ARCH_ESP_BYTES);
         assert_eq!(a, b);
         assert_eq!(report.fat_type, "FAT32");
         assert_eq!(report.volume_id, "53424D31");

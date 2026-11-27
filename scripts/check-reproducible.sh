@@ -1,9 +1,12 @@
 #!/bin/sh
 # Build the medium pinned by a lock twice, into two fresh directories, and
-# require every output (raw, zst, sidecars, manifest, receipt) to be
-# byte-identical.
+# require every output (raw, zst, sidecars, release-manifest.v1.json,
+# build-receipt.json) to be byte-identical.
 #
-#   scripts/check-reproducible.sh [--keep] [--no-compress] LOCK
+#   scripts/check-reproducible.sh [--arch ARCH] [--profile PROFILE] [--keep] [--no-compress] LOCK
+#
+# ARCH defaults to ${SBM_ARCH:-native} (x86_64, aarch64, or experimental dualarch).
+# PROFILE defaults to ${SBM_PROFILE:-offline-full} (ADR-012 preset).
 #
 # By default, run A's large disk images (.raw / .raw.zst) are hashed and
 # removed before run B starts, and run B's large disk images are removed
@@ -13,21 +16,51 @@
 # Pass --keep (or SBM_REPRO_KEEP=1) to retain both full output sets.
 set -eu
 
+ARCH=${SBM_ARCH:-native}
+PROFILE=${SBM_PROFILE:-offline-full}
 KEEP=${SBM_REPRO_KEEP:-0}
 COMPRESS=${SBM_COMPRESS:-1}
 LOCK=""
 
+usage() {
+    echo "usage: check-reproducible.sh [--arch native|x86_64|aarch64|dualarch] [--profile offline-full] [--keep] [--no-compress] LOCK" >&2
+}
+
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --keep) KEEP=1; shift ;;
-        --no-compress) COMPRESS=0; shift ;;
+        --arch)
+            [ "$#" -ge 2 ] || { usage; exit 2; }
+            ARCH=$2
+            shift 2
+            ;;
+        --arch=*)
+            ARCH=${1#*=}
+            shift
+            ;;
+        --profile)
+            [ "$#" -ge 2 ] || { usage; exit 2; }
+            PROFILE=$2
+            shift 2
+            ;;
+        --profile=*)
+            PROFILE=${1#*=}
+            shift
+            ;;
+        --keep)
+            KEEP=1
+            shift
+            ;;
+        --no-compress)
+            COMPRESS=0
+            shift
+            ;;
         -h|--help)
-            echo "usage: check-reproducible.sh [--keep] [--no-compress] LOCK" >&2
+            usage
             exit 0
             ;;
         -*)
             echo "unknown option: $1" >&2
-            echo "usage: check-reproducible.sh [--keep] [--no-compress] LOCK" >&2
+            usage
             exit 2
             ;;
         *)
@@ -41,7 +74,7 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-[ -n "$LOCK" ] || { echo "usage: check-reproducible.sh [--keep] [--no-compress] LOCK" >&2; exit 2; }
+[ -n "$LOCK" ] || { usage; exit 2; }
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 COMMIT=${SBM_RELEASE_COMMIT:-$(git -C "$ROOT" rev-parse HEAD)}
@@ -53,9 +86,20 @@ BIN=$ROOT/target/release/sbm-install
 build_one() {
     out_dir=$1
     if [ "$COMPRESS" = "0" ]; then
-        "$BIN" media build --lock "$LOCK" --out-dir "$out_dir" --git-commit "$COMMIT" --no-compress >/dev/null
+        "$BIN" media build \
+            --lock "$LOCK" \
+            --out-dir "$out_dir" \
+            --arch "$ARCH" \
+            --profile "$PROFILE" \
+            --git-commit "$COMMIT" \
+            --no-compress >/dev/null
     else
-        "$BIN" media build --lock "$LOCK" --out-dir "$out_dir" --git-commit "$COMMIT" >/dev/null
+        "$BIN" media build \
+            --lock "$LOCK" \
+            --out-dir "$out_dir" \
+            --arch "$ARCH" \
+            --profile "$PROFILE" \
+            --git-commit "$COMMIT" >/dev/null
     fi
 }
 
@@ -115,9 +159,9 @@ if [ "$count_a" != "$count_b" ]; then
     status=1
 fi
 
-python3 - "$LOCK" "$COMMIT" "$COMPRESS" "$status" "$WORK/run-a.sha256" "$WORK/run-b.sha256" "$WORK/repro-report.json" <<'PY'
+python3 - "$LOCK" "$COMMIT" "$ARCH" "$PROFILE" "$COMPRESS" "$status" "$WORK/run-a.sha256" "$WORK/run-b.sha256" "$WORK/repro-report.json" <<'PY'
 import json, pathlib, sys
-lock, commit, compress, status, fa, fb, out = sys.argv[1:]
+lock, commit, arch, profile, compress, status, fa, fb, out = sys.argv[1:]
 def parse(path):
     entries = {}
     for line in pathlib.Path(path).read_text().splitlines():
@@ -131,6 +175,8 @@ b = parse(fb)
 report = {
     "lock": lock,
     "git_commit": commit,
+    "arch": arch,
+    "profile": profile,
     "compressed": compress != "0",
     "reproducible": status == "0",
     "files": {

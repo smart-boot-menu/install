@@ -1,16 +1,24 @@
-//! Assemble one dual-architecture GPT medium from locked inputs.
+//! Assemble one architecture-specific (`x86_64` or `aarch64`) or optional
+//! experimental dual-architecture GPT medium from locked inputs.
 //!
-//! Order of operations: validate every input, plan the layout, write the
-//! raw image to a staged `.partial` file, verify that file end to end, and
-//! only then rename it into place and derive the compressed form, sidecars,
-//! release manifest and receipt. Any failure removes the staged file.
+//! One single architecture-aware pipeline handles every supported target and
+//! ADR-012 preset (`offline-full` in 0.0.1).
+//!
+//! Order of operations: validate profile & target, validate every selected
+//! input, plan the layout, write the raw image to a staged `.partial` file,
+//! verify that file end to end, and only then rename it into place and derive
+//! the compressed form, sidecars, complete `release-manifest.v1.json` and
+//! `build-receipt.json`. Any failure removes the staged file.
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use sbm_protocol::{BootPolicy, OfflineBehavior, RecoveryManifest, RecoverySlotDescriptor};
-use sbm_types::{CpuArch, ReleaseManifest, ReleaseMedia};
+use sbm_types::{
+    ComponentKind, CpuArch, FirmwarePlatform, ReleaseArtifact, ReleaseManifest, ReleaseMedia,
+};
 use sha2::{Digest, Sha256};
 
 use crate::core_input::{self, CoreInput, MenuInput, efi_path, slot_uki_path};
@@ -18,11 +26,14 @@ use crate::error::{MediaError, Result};
 use crate::esp::{self, EspContents};
 use crate::gpt::{self, GptPartition, Guid, SECTOR, types};
 use crate::io::{MIB, align_up, copy_range, sha256_file, sha256_hex};
-use crate::lock::{self, ARCHES, MediaLock, arch_name};
+use crate::lock::{self, MediaLock, arch_name};
 use crate::metadata::{
-    self, BuildReceipt, ComponentRecord, EspRecord, FIXTURE_WARNING, FileRecord, MEDIA_SCHEMA,
-    MediaDescription, OutputRecord, PartitionRecord, RECEIPT_SCHEMA, ToolRecord, paths,
+    self, BuildCommands, BuildReceipt, ComponentRecord, EspRecord, FIXTURE_WARNING, FileRecord,
+    MEDIA_SCHEMA, MediaDescription, OutputRecord, PackageProvenance, PartitionRecord,
+    RECEIPT_SCHEMA, RELEASE_MANIFEST_FILENAME, RELEASE_MANIFEST_LAB_FILENAME, TRUST_DISCLAIMER,
+    ToolRecord, TrustBoundaryRecord, paths,
 };
+use crate::profile::{DistributionProfile, MediaTarget, ProfilePreset};
 use crate::safety::{FileIdentity, create_staged_output, reject_device_path, write_small_output};
 use crate::verify::{self, VerifyOptions};
 
@@ -36,6 +47,14 @@ pub struct BuildOptions {
     pub out_dir: PathBuf,
     /// Commit of the release coordination, recorded in ReleaseManifest.
     pub git_commit: String,
+    /// Target architecture set (`x86_64`, `aarch64`, or experimental `dualarch`).
+    /// `None` resolves via [`MediaLock::resolve_default_target`] (single-arch
+    /// lockfile target, lockfile `default_target`, or native host architecture).
+    pub target: Option<MediaTarget>,
+    /// Declarative distribution profile preset (defaults to `offline-full`).
+    pub profile: DistributionProfile,
+    /// Optional ESP size floor override in MiB (cannot go below Spec 03 floor).
+    pub esp_mib: Option<u64>,
     pub zstd_level: i32,
     pub compress: bool,
     /// Lab-only: preselect a target through a one-shot policy. The result
@@ -45,6 +64,8 @@ pub struct BuildOptions {
 
 #[derive(Debug, Clone)]
 pub struct BuildResult {
+    pub target: MediaTarget,
+    pub profile: DistributionProfile,
     pub raw: PathBuf,
     pub zst: Option<PathBuf>,
     pub release_manifest: PathBuf,
@@ -52,9 +73,9 @@ pub struct BuildResult {
     pub receipt: BuildReceipt,
 }
 
-pub fn media_basename(lock: &MediaLock, lab: bool) -> String {
-    let mut name = format!("sbm-{}-uefi-dualarch", lock.release_version);
-    if lock.is_fixture() {
+pub fn media_basename(lock: &MediaLock, target: MediaTarget, lab: bool) -> String {
+    let mut name = format!("sbm-{}-uefi-{}", lock.release_version, target.slug());
+    if lock.is_fixture_for(target) {
         name.push_str("-fixture");
     }
     if lab {
@@ -122,9 +143,22 @@ pub fn partition_record(p: &GptPartition, sha256: Option<String>) -> PartitionRe
     }
 }
 
-fn component_records(menus: &[MenuInput], cores: &[CoreInput]) -> Vec<ComponentRecord> {
+fn component_records(
+    menus: &[MenuInput],
+    cores: &[CoreInput],
+    core_provenance: &[Option<PackageProvenance>],
+) -> Vec<ComponentRecord> {
     let mut out = Vec::new();
     for m in menus {
+        let sbat_generation = m
+            .sbat
+            .as_ref()
+            .and_then(|s| s.effective_generation(&["sbm"]));
+        let sbat_entries = m
+            .sbat
+            .as_ref()
+            .map(|s| s.entries.clone())
+            .unwrap_or_default();
         out.push(ComponentRecord {
             role: "menu".into(),
             arch: arch_name(m.arch).into(),
@@ -135,9 +169,27 @@ fn component_records(menus: &[MenuInput], cores: &[CoreInput]) -> Vec<ComponentR
             fixture: m.locked.fixture,
             uki_sha256: None,
             roothash: None,
+            sbat_generation,
+            sbat_entries,
+            authenticode_present: m.pe.signed,
+            secure_boot_trust: m.pe.secure_boot_trust().as_str().into(),
+            production_secure_boot_claimed: false,
+            signature_bundle_url: m.locked.signature_bundle_url.clone(),
+            package_provenance: None,
         });
     }
-    for c in cores {
+    for (c, prov) in cores.iter().zip(core_provenance.iter()) {
+        let sbat_generation = c
+            .uki_info
+            .sbat
+            .as_ref()
+            .and_then(|s| s.effective_generation(&["uki", "systemd-stub"]));
+        let sbat_entries = c
+            .uki_info
+            .sbat
+            .as_ref()
+            .map(|s| s.entries.clone())
+            .unwrap_or_default();
         out.push(ComponentRecord {
             role: "core".into(),
             arch: arch_name(c.arch).into(),
@@ -148,12 +200,57 @@ fn component_records(menus: &[MenuInput], cores: &[CoreInput]) -> Vec<ComponentR
             fixture: c.locked.fixture,
             uki_sha256: Some(c.summary.uki_sha256.clone()),
             roothash: Some(c.summary.roothash.clone()),
+            sbat_generation,
+            sbat_entries,
+            authenticode_present: c.uki_info.signed,
+            secure_boot_trust: c.uki_info.secure_boot_trust().as_str().into(),
+            production_secure_boot_claimed: false,
+            signature_bundle_url: c.locked.signature_bundle_url.clone(),
+            package_provenance: prov.clone(),
         });
     }
     out
 }
 
-/// Planned partition table for the five-partition layout.
+fn release_artifacts(menus: &[MenuInput], cores: &[CoreInput]) -> Vec<ReleaseArtifact> {
+    let mut out = Vec::with_capacity(menus.len() + cores.len());
+    for m in menus {
+        out.push(ReleaseArtifact {
+            component: ComponentKind::SbmUefi,
+            arch: m.arch,
+            platform: FirmwarePlatform::UefiNative,
+            filename: format!("sbm-uefi-{}.efi", arch_name(m.arch)),
+            size_bytes: m.bytes.len() as u64,
+            sha256: m.sha256.clone(),
+            sbat_generation: m
+                .sbat
+                .as_ref()
+                .and_then(|s| s.effective_generation(&["sbm"])),
+            signature_bundle_url: m.locked.signature_bundle_url.clone(),
+        });
+    }
+    for c in cores {
+        out.push(ReleaseArtifact {
+            component: ComponentKind::SbmCoreUki,
+            arch: c.arch,
+            platform: FirmwarePlatform::UefiNative,
+            filename: format!("sbm-core-{}.efi", arch_name(c.arch)),
+            size_bytes: c.uki.len() as u64,
+            sha256: c.summary.uki_sha256.clone(),
+            sbat_generation: c
+                .uki_info
+                .sbat
+                .as_ref()
+                .and_then(|s| s.effective_generation(&["uki", "systemd-stub"])),
+            signature_bundle_url: c.locked.signature_bundle_url.clone(),
+        });
+    }
+    out
+}
+
+/// Planned partition table: 3 partitions for single-arch media (ESP + native
+/// root + native verity), 5 partitions for optional experimental dual-arch
+/// media (ESP + x86_64 root/verity + aarch64 root/verity).
 pub fn plan_partitions(
     esp_bytes: u64,
     esp_guid: Guid,
@@ -202,46 +299,79 @@ pub fn plan_partitions(
 struct Loaded {
     lock: MediaLock,
     lock_sha256: String,
+    preset: ProfilePreset,
     menus: Vec<MenuInput>,
     cores: Vec<CoreInput>,
+    core_provenance: Vec<Option<PackageProvenance>>,
 }
 
-fn load_inputs(lock_path: &Path) -> Result<Loaded> {
-    let (lock, lock_sha256) = lock::load(lock_path)?;
+fn load_inputs(opts: &BuildOptions) -> Result<Loaded> {
+    let (lock, lock_sha256) = lock::load(&opts.lock_path)?;
+    let target = match opts.target {
+        Some(t) => t,
+        None => lock.resolve_default_target()?,
+    };
+    let profile = if opts.profile == DistributionProfile::OfflineFull {
+        lock.profile.unwrap_or(DistributionProfile::OfflineFull)
+    } else {
+        opts.profile
+    };
+    let preset = ProfilePreset::resolve(profile, target, opts.esp_mib.or(lock.esp_mib))?;
+
+    // Verify the lock contains every architecture required by the target before reading bytes.
+    let _ = lock.inputs_for(target)?;
+
     let mut menus = Vec::new();
-    for arch in ARCHES {
-        let locked = lock.menu.get(arch);
+    for &arch in target.arches() {
+        let locked = lock.menu.get(arch).ok_or_else(|| {
+            MediaError::input("lock", format!("missing menu.{}", arch_name(arch)))
+        })?;
         menus.push(core_input::load_menu(
-            &lock::resolve(lock_path, locked),
+            &lock::resolve(&opts.lock_path, locked),
             locked,
             arch,
         )?);
     }
     let mut cores = Vec::new();
-    for arch in ARCHES {
-        let locked = lock.core.get(arch);
+    let mut core_provenance = Vec::new();
+    for &arch in target.arches() {
+        let locked = lock.core.get(arch).ok_or_else(|| {
+            MediaError::input("lock", format!("missing core.{}", arch_name(arch)))
+        })?;
         cores.push(core_input::load_core(
-            &lock::resolve(lock_path, locked),
+            &lock::resolve(&opts.lock_path, locked),
             locked,
             arch,
         )?);
+        let what = format!("core.{}", arch_name(arch));
+        core_provenance.push(core_input::load_package_provenance(
+            &opts.lock_path,
+            locked,
+            &what,
+        )?);
     }
-    if cores[0].uki_info.roothash == cores[1].uki_info.roothash {
-        return Err(MediaError::input(
-            "core",
-            "both architectures carry the same root hash",
-        ));
+    let mut hashes = BTreeSet::new();
+    for c in &cores {
+        if !hashes.insert(c.uki_info.roothash.as_str()) {
+            return Err(MediaError::input(
+                "core",
+                "two architectures carry the same root hash",
+            ));
+        }
     }
     Ok(Loaded {
         lock,
         lock_sha256,
+        preset,
         menus,
         cores,
+        core_provenance,
     })
 }
 
 fn derive_seed(
     lock: &MediaLock,
+    preset: &ProfilePreset,
     menus: &[MenuInput],
     cores: &[CoreInput],
     lab: Option<&str>,
@@ -249,7 +379,9 @@ fn derive_seed(
     let mut h = Sha256::new();
     h.update(lock.release_version.as_bytes());
     h.update(lock.source_date_epoch.to_le_bytes());
-    h.update([u8::from(lock.is_fixture())]);
+    h.update(preset.profile.as_str().as_bytes());
+    h.update(preset.target.slug().as_bytes());
+    h.update([u8::from(lock.is_fixture_for(preset.target))]);
     for m in menus {
         h.update(m.sha256.as_bytes());
     }
@@ -390,30 +522,40 @@ pub fn build(opts: &BuildOptions) -> Result<BuildResult> {
     let Loaded {
         lock,
         lock_sha256,
+        preset,
         menus,
         cores,
-    } = load_inputs(&opts.lock_path)?;
+        core_provenance,
+    } = load_inputs(opts)?;
+    let target = preset.target;
+    let arch_names: Vec<String> = target
+        .arches()
+        .iter()
+        .map(|a| arch_name(*a).to_string())
+        .collect();
+
     std::fs::create_dir_all(&opts.out_dir).map_err(|e| MediaError::io(&opts.out_dir, e))?;
     let lab = opts.lab_one_shot.as_deref();
-    let seed = derive_seed(&lock, &menus, &cores, lab);
+    let seed = derive_seed(&lock, &preset, &menus, &cores, lab);
     let disk_guid = Guid::derive("disk", &[&seed]);
     let esp_guid = Guid::derive("esp", &[&seed]);
     let volume_id = {
         let g = Guid::derive("fat-volume-id", &[&seed]).0;
         u32::from_le_bytes([g[0], g[1], g[2], g[3]])
     };
-    let fixture = lock.is_fixture();
+    let fixture = lock.is_fixture_for(target);
     let label = if fixture { "SBM-FIXTURE" } else { "SBM" };
 
     let mut contents = esp_contents(&menus, &cores, lab)?;
     // Reserve room for media.json (a few KiB) in the size calculation.
-    let esp_bytes = esp::esp_size_for(
+    let esp_bytes = esp::esp_size_for_min(
         contents.payload_bytes() + 64 * 1024,
         contents.files.len() + 1,
+        preset.min_esp_bytes,
     );
     let (parts, total_sectors) = plan_partitions(esp_bytes, esp_guid, &cores)?;
 
-    let components = component_records(&menus, &cores);
+    let components = component_records(&menus, &cores, &core_provenance);
     let mut partition_records = vec![partition_record(&parts[0], None)];
     for (i, core) in cores.iter().enumerate() {
         partition_records.push(partition_record(
@@ -436,6 +578,11 @@ pub fn build(opts: &BuildOptions) -> Result<BuildResult> {
         } else {
             candidate.into()
         },
+        profile: preset.profile.as_str().into(),
+        target: target.slug().into(),
+        architectures: arch_names.clone(),
+        experimental: preset.experimental,
+        experimental_warning: preset.experimental_warning.clone(),
         warning: warning.clone(),
         source_date_epoch: lock.source_date_epoch,
         sbm_common_revision: lock.sbm_common_revision.clone(),
@@ -453,7 +600,7 @@ pub fn build(opts: &BuildOptions) -> Result<BuildResult> {
     };
     contents.add_file(paths::MEDIA, metadata::to_json(&media)?);
 
-    let base = media_basename(&lock, lab.is_some());
+    let base = media_basename(&lock, target, lab.is_some());
     let raw_path = opts.out_dir.join(format!("{base}.raw"));
     let identities: Vec<&FileIdentity> = menus
         .iter()
@@ -471,11 +618,10 @@ pub fn build(opts: &BuildOptions) -> Result<BuildResult> {
         lock.source_date_epoch,
         &contents,
     )?;
-    if esp_report.free_bytes < esp::MIN_FREE_BYTES {
+    if esp_report.free_bytes < preset.min_free_esp_bytes {
         return Err(MediaError::Layout(format!(
             "ESP has {} bytes free, need {}",
-            esp_report.free_bytes,
-            esp::MIN_FREE_BYTES
+            esp_report.free_bytes, preset.min_free_esp_bytes
         )));
     }
     staged
@@ -488,6 +634,7 @@ pub fn build(opts: &BuildOptions) -> Result<BuildResult> {
         staged.partial_path(),
         &VerifyOptions {
             expect_fixture: Some(fixture),
+            expect_target: Some(target),
             expect_lab: lab.is_some(),
             skip_verity: false,
         },
@@ -513,48 +660,96 @@ pub fn build(opts: &BuildOptions) -> Result<BuildResult> {
         zst_final = Some(zst_path);
     }
 
+    let git_commit_lower = opts.git_commit.to_ascii_lowercase();
     let manifest = ReleaseManifest {
         schema_version: sbm_types::RELEASE_MANIFEST_SCHEMA_VERSION_V1_1.to_string(),
         release_version: lock.release_version.clone(),
         channel: lock.channel,
         published_at_unix: lock.source_date_epoch,
-        git_commit: opts.git_commit.to_ascii_lowercase(),
+        git_commit: git_commit_lower.clone(),
         minimum_protocol_major: sbm_protocol::PROTOCOL_V1.major,
         minimum_protocol_minor: sbm_protocol::PROTOCOL_V1.minor,
-        artifacts: Vec::new(),
+        artifacts: release_artifacts(&menus, &cores),
         media: outputs
             .iter()
             .map(|o| ReleaseMedia {
                 filename: o.filename.clone(),
                 size_bytes: o.size_bytes,
                 sha256: o.sha256.clone(),
-                architectures: ARCHES.to_vec(),
+                architectures: target.arches().to_vec(),
             })
             .collect(),
     };
-    let manifest_path = opts.out_dir.join(if lab.is_some() {
-        "release-manifest-lab.json"
+    metadata::validate_release_manifest(&manifest)?;
+    let manifest_filename = if lab.is_some() {
+        RELEASE_MANIFEST_LAB_FILENAME
     } else {
-        "release-manifest.json"
-    });
-    write_small_output(&manifest_path, &metadata::to_json(&manifest)?)?;
+        RELEASE_MANIFEST_FILENAME
+    };
+    let manifest_bytes = metadata::to_json(&manifest)?;
+    let manifest_sha256 = sha256_hex(&manifest_bytes);
+    let manifest_path = opts.out_dir.join(manifest_filename);
+    write_small_output(&manifest_path, &manifest_bytes)?;
+
+    let lock_basename = opts
+        .lock_path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "media.lock.toml".into());
+    let compress_flag = if opts.compress { "" } else { " --no-compress" };
+    let esp_flag = opts
+        .esp_mib
+        .or(lock.esp_mib)
+        .map(|m| format!(" --esp-mib {m}"))
+        .unwrap_or_default();
+    let build_cmd = format!(
+        "sbm-install media build --lock media/{lock_basename} --arch {} --profile {}{esp_flag} --out-dir <OUT_DIR> --git-commit {git_commit_lower} --zstd-level {}{compress_flag}",
+        target.slug(),
+        preset.profile.as_str(),
+        opts.zstd_level,
+    );
+    let verify_cmd = format!(
+        "sbm-install media verify <OUT_DIR>/{base}.raw --arch {} --expect {} --sidecar <OUT_DIR>/{base}.raw.sha256 --release-manifest <OUT_DIR>/{manifest_filename}",
+        target.slug(),
+        candidate,
+    );
 
     let receipt = BuildReceipt {
         schema: RECEIPT_SCHEMA.into(),
         release_version: lock.release_version.clone(),
         channel: channel_name(lock.channel),
         candidate: media.candidate.clone(),
+        profile: preset.profile.as_str().into(),
+        target: target.slug().into(),
+        architectures: arch_names,
+        experimental: preset.experimental,
+        experimental_warning: preset.experimental_warning,
         warning,
         source_date_epoch: lock.source_date_epoch,
-        git_commit: opts.git_commit.to_ascii_lowercase(),
+        git_commit: git_commit_lower,
         sbm_common_revision: lock.sbm_common_revision.clone(),
         lock_sha256,
+        release_manifest_filename: manifest_filename.into(),
+        release_manifest_sha256: manifest_sha256,
         tool: ToolRecord {
             name: "sbm-install".into(),
             version: env!("CARGO_PKG_VERSION").into(),
+            rustc_version: env!("SBM_RUSTC_VERSION").into(),
+            build_target: env!("SBM_BUILD_TARGET").into(),
             zstd_library: zstd_version(),
             zstd_level: opts.zstd_level,
+            compressed: opts.compress,
         },
+        trust_boundary: Some(TrustBoundaryRecord {
+            release_signing_status: "unsigned-local-assembly".into(),
+            production_tuf_signed: false,
+            secure_boot_production_claimed: false,
+            note: TRUST_DISCLAIMER.into(),
+        }),
+        commands: Some(BuildCommands {
+            build: build_cmd,
+            verify: verify_cmd,
+        }),
         components,
         disk_guid: disk_guid.to_string(),
         sector_size: SECTOR,
@@ -585,6 +780,8 @@ pub fn build(opts: &BuildOptions) -> Result<BuildResult> {
     });
     write_small_output(&receipt_path, &metadata::to_json(&receipt)?)?;
     Ok(BuildResult {
+        target,
+        profile: preset.profile,
         raw: raw_final,
         zst: zst_final,
         release_manifest: manifest_path,

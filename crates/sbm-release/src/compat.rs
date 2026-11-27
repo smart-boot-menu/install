@@ -1,11 +1,13 @@
 //! Release compatibility checks (Spec 07: ReleaseManifest, ProtocolVersion,
-//! channel policy, architecture coverage, SBAT floor, and key-scope gating).
+//! channel policy, architecture coverage, artifact completeness, SBAT floor,
+//! and key-scope gating).
 
 use serde::{Deserialize, Serialize};
 
+use sbm_media::metadata::validate_release_manifest;
 use sbm_protocol::PROTOCOL_V1;
 use sbm_types::{
-    CpuArch, RELEASE_MANIFEST_SCHEMA_VERSION_V1_1, ReleaseChannel, ReleaseManifest,
+    ComponentKind, CpuArch, RELEASE_MANIFEST_SCHEMA_VERSION_V1_1, ReleaseChannel, ReleaseManifest,
     SCHEMA_VERSION_V1,
 };
 
@@ -41,7 +43,11 @@ pub struct CompatReport {
     pub release_version: String,
     pub channel: ReleaseChannel,
     pub key_scope: KeyScope,
+    /// Always `false` from manifest inspection alone: Secure Boot trust
+    /// requires verified firmware certificate chaining, not mere signature presence.
+    pub secure_boot_production_claimed: bool,
     pub matched_media: Vec<String>,
+    pub matched_artifacts: Vec<String>,
     pub checks: Vec<String>,
     pub errors: Vec<String>,
 }
@@ -64,6 +70,16 @@ pub fn check_manifest_compat(
             "unsupported ReleaseManifest schema_version {:?}",
             manifest.schema_version
         ));
+    }
+
+    match validate_release_manifest(manifest) {
+        Ok(()) => checks.push(format!(
+            "manifest structural completeness verified (git_commit {}, {} artifact(s), {} media)",
+            &manifest.git_commit[..12.min(manifest.git_commit.len())],
+            manifest.artifacts.len(),
+            manifest.media.len()
+        )),
+        Err(e) => errors.push(format!("malformed or incomplete manifest: {e}")),
     }
 
     // Spec 07 section 18: major must match; minimum minor must not exceed what we speak.
@@ -110,7 +126,8 @@ pub fn check_manifest_compat(
             );
         }
         KeyScope::Development => {
-            checks.push("key scope: DEVELOPMENT (explicitly opted in)".into());
+            checks
+                .push("key scope: DEVELOPMENT (explicitly opted in; NOT production trust)".into());
         }
         KeyScope::Production => {
             checks.push("key scope: production".into());
@@ -123,13 +140,17 @@ pub fn check_manifest_compat(
         .filter(|m| m.architectures.contains(&req.arch))
         .map(|m| m.filename.clone())
         .collect();
-    let matched_artifacts: Vec<&sbm_types::ReleaseArtifact> = manifest
+    let matched_artifacts_refs: Vec<&sbm_types::ReleaseArtifact> = manifest
         .artifacts
         .iter()
         .filter(|a| a.arch == req.arch)
         .collect();
+    let matched_artifacts: Vec<String> = matched_artifacts_refs
+        .iter()
+        .map(|a| a.filename.clone())
+        .collect();
 
-    if matched_media.is_empty() && matched_artifacts.is_empty() {
+    if matched_media.is_empty() && matched_artifacts_refs.is_empty() {
         errors.push(format!(
             "release lists no media or artifacts for {:?}",
             req.arch
@@ -139,19 +160,47 @@ pub fn check_manifest_compat(
             "architecture {:?} covered ({} media, {} artifacts)",
             req.arch,
             matched_media.len(),
-            matched_artifacts.len()
+            matched_artifacts_refs.len()
         ));
     }
 
     if let Some(floor) = req.min_sbat_generation {
-        for art in &matched_artifacts {
-            if let Some(sbat_gen) = art.sbat_generation
-                && sbat_gen < floor
-            {
-                errors.push(format!(
-                    "artifact {} has SBAT generation {sbat_gen} < required minimum {floor}",
-                    art.filename
-                ));
+        let efi_artifacts: Vec<&&sbm_types::ReleaseArtifact> = matched_artifacts_refs
+            .iter()
+            .filter(|a| {
+                matches!(
+                    a.component,
+                    ComponentKind::SbmUefi | ComponentKind::SbmCoreUki
+                )
+            })
+            .collect();
+        if efi_artifacts.is_empty() {
+            errors.push(format!(
+                "min_sbat_generation {floor} requested, but no EFI artifacts were listed for {:?}",
+                req.arch
+            ));
+        } else {
+            for art in efi_artifacts {
+                match art.sbat_generation {
+                    Some(sbat_gen) if sbat_gen >= floor => {
+                        checks.push(format!(
+                            "sbat: {} generation {sbat_gen} >= {floor}",
+                            art.filename
+                        ));
+                    }
+                    Some(sbat_gen) => {
+                        errors.push(format!(
+                            "artifact {} has SBAT generation {sbat_gen} < required minimum {floor}",
+                            art.filename
+                        ));
+                    }
+                    None => {
+                        errors.push(format!(
+                            "artifact {} has no sbat_generation; required minimum is {floor}",
+                            art.filename
+                        ));
+                    }
+                }
             }
         }
     }
@@ -161,7 +210,9 @@ pub fn check_manifest_compat(
         release_version: manifest.release_version.clone(),
         channel: manifest.channel,
         key_scope,
+        secure_boot_production_claimed: false,
         matched_media,
+        matched_artifacts,
         checks,
         errors,
     }
@@ -170,7 +221,7 @@ pub fn check_manifest_compat(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sbm_types::ReleaseMedia;
+    use sbm_types::{FirmwarePlatform, ReleaseArtifact, ReleaseMedia};
 
     fn sample_manifest() -> ReleaseManifest {
         ReleaseManifest {
@@ -181,12 +232,33 @@ mod tests {
             git_commit: "0".repeat(40),
             minimum_protocol_major: 1,
             minimum_protocol_minor: 0,
-            artifacts: Vec::new(),
+            artifacts: vec![
+                ReleaseArtifact {
+                    component: ComponentKind::SbmUefi,
+                    arch: CpuArch::X86_64,
+                    platform: FirmwarePlatform::UefiNative,
+                    filename: "sbm-uefi-x86_64.efi".into(),
+                    size_bytes: 230_912,
+                    sha256: "b".repeat(64),
+                    sbat_generation: Some(1),
+                    signature_bundle_url: None,
+                },
+                ReleaseArtifact {
+                    component: ComponentKind::SbmCoreUki,
+                    arch: CpuArch::X86_64,
+                    platform: FirmwarePlatform::UefiNative,
+                    filename: "sbm-core-x86_64.efi".into(),
+                    size_bytes: 80_000_000,
+                    sha256: "c".repeat(64),
+                    sbat_generation: Some(1),
+                    signature_bundle_url: None,
+                },
+            ],
             media: vec![ReleaseMedia {
-                filename: "sbm-0.0.1-uefi-dualarch.raw".into(),
+                filename: "sbm-0.0.1-uefi-x86_64.raw".into(),
                 size_bytes: 1024,
                 sha256: "a".repeat(64),
-                architectures: vec![CpuArch::X86_64, CpuArch::Aarch64],
+                architectures: vec![CpuArch::X86_64],
             }],
         }
     }
@@ -198,19 +270,42 @@ mod tests {
         assert!(!check_manifest_compat(&m, KeyScope::Development, &req).compatible);
         let mut dev_req = req;
         dev_req.allow_development_keys = true;
-        assert!(check_manifest_compat(&m, KeyScope::Development, &dev_req).compatible);
+        let report = check_manifest_compat(&m, KeyScope::Development, &dev_req);
+        assert!(report.compatible, "errors: {:?}", report.errors);
+        assert!(!report.secure_boot_production_claimed);
+        assert_eq!(report.matched_artifacts.len(), 2);
     }
 
     #[test]
-    fn protocol_and_channel_mismatches_fail_closed() {
+    fn protocol_channel_arch_and_sbat_mismatches_fail_closed() {
         let mut m = sample_manifest();
-        m.minimum_protocol_major = 2;
         let mut req = CompatRequest::for_arch(CpuArch::X86_64);
         req.allow_development_keys = true;
-        assert!(!check_manifest_compat(&m, KeyScope::Development, &req).compatible);
 
+        // Wrong architecture (manifest is x86_64-only).
+        let mut arm_req = CompatRequest::for_arch(CpuArch::Aarch64);
+        arm_req.allow_development_keys = true;
+        assert!(!check_manifest_compat(&m, KeyScope::Development, &arm_req).compatible);
+
+        // SBAT floor enforcement (generation 1 fails against floor 2; None fails against floor 1).
+        req.min_sbat_generation = Some(2);
+        assert!(!check_manifest_compat(&m, KeyScope::Development, &req).compatible);
+        req.min_sbat_generation = Some(1);
+        assert!(check_manifest_compat(&m, KeyScope::Development, &req).compatible);
+        m.artifacts[1].sbat_generation = None;
+        assert!(!check_manifest_compat(&m, KeyScope::Development, &req).compatible);
+        m.artifacts[1].sbat_generation = Some(1);
+
+        // Protocol & channel mismatch.
+        m.minimum_protocol_major = 2;
+        assert!(!check_manifest_compat(&m, KeyScope::Development, &req).compatible);
         m.minimum_protocol_major = 1;
         m.channel = ReleaseChannel::Nightly;
+        assert!(!check_manifest_compat(&m, KeyScope::Development, &req).compatible);
+
+        // Empty artifacts with media present fails completeness check.
+        m.channel = ReleaseChannel::Beta;
+        m.artifacts.clear();
         assert!(!check_manifest_compat(&m, KeyScope::Development, &req).compatible);
     }
 }

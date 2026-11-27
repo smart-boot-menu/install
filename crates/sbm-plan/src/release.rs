@@ -2,13 +2,15 @@
 //!
 //! The medium is checked end to end by [`sbm_media::verify::verify_image`]
 //! (GPT, ESP, recovery manifest, policy, PE machines, PARTUUIDs derived from
-//! the roothash, both dm-verity trees recomputed). On top of that this
-//! module hashes the whole file, cross-checks an optional `sha256sum`
-//! sidecar and an optional ReleaseManifest, checks protocol compatibility,
-//! and extracts the per-architecture payload the install plan copies.
+//! the roothash, dm-verity trees recomputed). On top of that this module
+//! hashes the whole file, cross-checks an optional `sha256sum` sidecar and an
+//! optional `release-manifest.v1.json` (validating schema, media entry,
+//! architectures, and every included `SbmUefi` / `SbmCoreUki` artifact
+//! record), checks protocol compatibility, and extracts the per-architecture
+//! payload the install plan copies.
 //!
 //! The ReleaseManifest is not signature-checked here; signed manifests are
-//! the Phase 4 prototype in `sbm-release` and are labelled as such.
+//! handled by `sbm-release` via TUF (`sbm-install release verify`).
 
 use std::path::Path;
 
@@ -19,19 +21,19 @@ use sbm_media::esp;
 use sbm_media::gpt::{self, GptPartition};
 use sbm_media::io::sha256_file;
 use sbm_media::lock::arch_name;
-use sbm_media::metadata::{MediaDescription, parse_sidecar, paths};
+use sbm_media::metadata::{MediaDescription, parse_sidecar, paths, validate_release_manifest};
 use sbm_media::pe;
 use sbm_media::safety::open_regular_input;
 use sbm_media::verify::{VerifyOptions, verify_image};
 use sbm_media::{MediaError, Result};
 use sbm_protocol::{PROTOCOL_V1, RecoveryManifest, RecoverySlotDescriptor};
-use sbm_types::{CpuArch, RELEASE_MANIFEST_SCHEMA_VERSION_V1_1, ReleaseManifest};
+use sbm_types::{ComponentKind, CpuArch, RELEASE_MANIFEST_SCHEMA_VERSION_V1_1, ReleaseManifest};
 
 #[derive(Debug, Clone, Default)]
 pub struct MediaCheck<'a> {
     /// `sha256sum`-format sidecar published next to the image.
     pub sidecar: Option<&'a Path>,
-    /// ReleaseManifest 1.1 that lists the image under `media`.
+    /// ReleaseManifest 1.1 (`release-manifest.v1.json`) that lists the image under `media`.
     pub release_manifest: Option<&'a Path>,
 }
 
@@ -170,9 +172,10 @@ pub fn verify_media(path: &Path, check: &MediaCheck<'_>) -> Result<VerifiedMedia
         checks.push("media: sha256 sidecar matches".into());
     }
 
-    if let Some(manifest_path) = check.release_manifest {
+    let parsed_manifest = if let Some(manifest_path) = check.release_manifest {
         let bytes = std::fs::read(manifest_path).map_err(|e| MediaError::io(manifest_path, e))?;
         let manifest: ReleaseManifest = serde_json::from_slice(&bytes)?;
+        validate_release_manifest(&manifest).map_err(|e| reject(manifest_path, e.to_string()))?;
         if manifest.schema_version != RELEASE_MANIFEST_SCHEMA_VERSION_V1_1 {
             return Err(reject(
                 manifest_path,
@@ -196,16 +199,16 @@ pub fn verify_media(path: &Path, check: &MediaCheck<'_>) -> Result<VerifiedMedia
                 actual: format!("{sha256} / {} bytes", input.size),
             });
         }
-        checks.push(format!(
-            "release manifest {}: media digest and size match; protocol {}.{} compatible (manifest is unsigned until Phase 4)",
-            manifest.release_version, manifest.minimum_protocol_major, manifest.minimum_protocol_minor
-        ));
-    }
+        Some((manifest_path, manifest))
+    } else {
+        None
+    };
 
     let report = verify_image(
         path,
         &VerifyOptions {
             expect_fixture: None,
+            expect_target: None,
             expect_lab: false,
             skip_verity: false,
         },
@@ -293,6 +296,74 @@ pub fn verify_media(path: &Path, check: &MediaCheck<'_>) -> Result<VerifiedMedia
             uki.len(),
             root.sectors(),
             verity.sectors()
+        ));
+    }
+
+    if let Some((manifest_path, rm)) = &parsed_manifest {
+        let actual_arches: Vec<CpuArch> = arches.iter().map(|a| a.arch).collect();
+        let entry = rm
+            .media
+            .iter()
+            .find(|m| m.filename == filename)
+            .ok_or_else(|| reject(manifest_path, format!("lists no media named {filename}")))?;
+        if entry.architectures != actual_arches {
+            return Err(reject(
+                manifest_path,
+                format!(
+                    "media entry {filename} declares architectures {:?}, but image contains {:?}",
+                    entry.architectures, actual_arches
+                ),
+            ));
+        }
+        for payload in &arches {
+            let uefi_art = rm
+                .artifacts
+                .iter()
+                .find(|a| a.component == ComponentKind::SbmUefi && a.arch == payload.arch)
+                .ok_or_else(|| {
+                    reject(
+                        manifest_path,
+                        format!("missing SbmUefi artifact for {}", arch_name(payload.arch)),
+                    )
+                })?;
+            if uefi_art.sha256 != payload.menu.sha256 || uefi_art.size_bytes != payload.menu.size {
+                return Err(reject(
+                    manifest_path,
+                    format!(
+                        "SbmUefi artifact for {} does not match the medium's menu binary",
+                        arch_name(payload.arch)
+                    ),
+                ));
+            }
+            let uki_art = rm
+                .artifacts
+                .iter()
+                .find(|a| a.component == ComponentKind::SbmCoreUki && a.arch == payload.arch)
+                .ok_or_else(|| {
+                    reject(
+                        manifest_path,
+                        format!(
+                            "missing SbmCoreUki artifact for {}",
+                            arch_name(payload.arch)
+                        ),
+                    )
+                })?;
+            if uki_art.sha256 != payload.uki.sha256 || uki_art.size_bytes != payload.uki.size {
+                return Err(reject(
+                    manifest_path,
+                    format!(
+                        "SbmCoreUki artifact for {} does not match the medium's recovery UKI",
+                        arch_name(payload.arch)
+                    ),
+                ));
+            }
+        }
+        checks.push(format!(
+            "release manifest {}: media, architectures, and {} component artifact(s) verified; protocol {}.{} compatible (signature verification requires `sbm-install release verify`)",
+            rm.release_version,
+            arches.len() * 2,
+            rm.minimum_protocol_major,
+            rm.minimum_protocol_minor
         ));
     }
 

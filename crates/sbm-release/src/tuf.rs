@@ -24,6 +24,7 @@ use tough::{ExpirationEnforcement, FilesystemTransport, IntoVec, RepositoryLoade
 use url::Url;
 
 use sbm_media::io::sha256_hex;
+use sbm_media::metadata::validate_release_manifest;
 use sbm_media::safety::{open_regular_input, reject_device_path};
 use sbm_types::ReleaseManifest;
 
@@ -50,10 +51,10 @@ pub enum KeyScope {
 
 #[derive(Debug, Clone)]
 pub struct DevTufPublishRequest {
-    /// Path to `release-manifest.json` produced by `sbm-media`.
+    /// Path to `release-manifest.v1.json` produced by `sbm-media`.
     pub manifest_path: PathBuf,
     /// Optional extra small files (such as `.sha256` sidecars or receipts) to
-    /// include as TUF targets alongside `release-manifest.json`.
+    /// include as TUF targets alongside `release-manifest.v1.json`.
     pub extra_targets: Vec<PathBuf>,
     /// Directory storing development PKCS#8 keys (`1.root.json`, `*.pkcs8`).
     /// Must stay outside `out_dir`.
@@ -217,9 +218,10 @@ pub fn publish_dev_tuf(req: &DevTufPublishRequest) -> Result<DevTufRepo> {
         ));
     }
 
-    // Validate the manifest before signing anything.
+    // Validate the manifest structurally before signing anything.
     let manifest_in = open_regular_input(&req.manifest_path)?;
-    let _manifest: ReleaseManifest = serde_json::from_reader(&manifest_in.file)?;
+    let manifest: ReleaseManifest = serde_json::from_reader(&manifest_in.file)?;
+    validate_release_manifest(&manifest)?;
     let manifest_name = req
         .manifest_path
         .file_name()

@@ -15,10 +15,12 @@ use sbm_media::assemble::{self, BuildOptions, BuildResult};
 use sbm_media::fixture::{self, CoreFixtureSpec};
 use sbm_media::io::{read_vec_at, sha256_file, write_at};
 use sbm_media::pe::{self, MACHINE_AARCH64, MACHINE_X86_64};
+use sbm_media::profile::{DistributionProfile, MediaTarget};
 use sbm_types::CpuArch;
 
 pub const EPOCH: i64 = 1_795_651_200;
 pub const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+pub const COMMON_REV: &str = "b3c77141504be71bfad6602d8df628f84f704c7b";
 pub const MENU_MARK: &str = "SBM-INSTALL-TEST-MENU";
 
 pub fn scratch(name: &str) -> tempfile::TempDir {
@@ -49,10 +51,19 @@ pub fn machine(arch: CpuArch) -> u16 {
     }
 }
 
+pub fn arch_tag(arch: CpuArch) -> &'static str {
+    match arch {
+        CpuArch::Aarch64 => "aarch64",
+        _ => "x86_64",
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Entry {
     pub file: String,
     pub fixture: bool,
+    pub package_manifest: Option<String>,
+    pub package_licenses: Option<String>,
 }
 
 /// Inputs plus a lock file whose digests are recomputed by `write_lock`.
@@ -63,9 +74,18 @@ pub struct World {
 
 impl World {
     pub fn new(name: &str) -> World {
+        Self::with_arches(name, &[CpuArch::X86_64, CpuArch::Aarch64])
+    }
+
+    pub fn new_single_arch(name: &str, arch: CpuArch) -> World {
+        Self::with_arches(name, &[arch])
+    }
+
+    pub fn with_arches(name: &str, arches: &[CpuArch]) -> World {
         let dir = scratch(name);
         let mut entries = BTreeMap::new();
-        for (arch, tag) in [(CpuArch::X86_64, "x86_64"), (CpuArch::Aarch64, "aarch64")] {
+        for &arch in arches {
+            let tag = arch_tag(arch);
             let menu = format!("menu-{tag}.efi");
             std::fs::write(dir.path().join(&menu), menu_efi(machine(arch))).expect("menu");
             entries.insert(
@@ -73,6 +93,8 @@ impl World {
                 Entry {
                     file: menu,
                     fixture: false,
+                    package_manifest: None,
+                    package_licenses: None,
                 },
             );
             let core = format!("core-{tag}.raw");
@@ -92,6 +114,8 @@ impl World {
                 Entry {
                     file: core,
                     fixture: true,
+                    package_manifest: None,
+                    package_licenses: None,
                 },
             );
         }
@@ -112,45 +136,71 @@ impl World {
         self.path(&self.entries[key].file)
     }
 
+    fn sha_or_zero(&self, rel: &str) -> String {
+        let path = self.path(rel);
+        std::fs::metadata(&path)
+            .ok()
+            .filter(|m| m.is_file())
+            .and_then(|_| File::open(&path).ok())
+            .map(|f| sha256_file(&f).expect("hash"))
+            .unwrap_or_else(|| "0".repeat(64))
+    }
+
     /// Rewrite the lock with digests of the files as they are now. Digests
     /// follow symlinks, so a symlinked input carries the right digest and is
     /// rejected only because it is a symlink.
     pub fn write_lock(&self) {
         let mut text = format!(
-            "schema = \"sbm-install.media-lock.v1\"\nrelease_version = \"0.0.1\"\nchannel = \"beta\"\nsource_date_epoch = {EPOCH}\nsbm_common_revision = \"{}\"\n",
-            "57e9b3d4858ed89247cffd6cfe79039d9c1526ef"
+            "schema = \"sbm-install.media-lock.v1\"\nrelease_version = \"0.0.1\"\nchannel = \"beta\"\nsource_date_epoch = {EPOCH}\nsbm_common_revision = \"{COMMON_REV}\"\n"
         );
         for (key, entry) in &self.entries {
-            let path = self.path(&entry.file);
-            let sha = std::fs::metadata(&path)
-                .ok()
-                .filter(|m| m.is_file())
-                .and_then(|_| File::open(&path).ok())
-                .map(|f| sha256_file(&f).expect("hash"))
-                .unwrap_or_else(|| "0".repeat(64));
+            let sha = self.sha_or_zero(&entry.file);
             text.push_str(&format!(
                 "\n[{key}]\npath = \"{}\"\nsha256 = \"{sha}\"\nsource = \"smart-boot-menu/install-tests\"\nrevision = \"{}\"\nversion = \"0.0.1\"\nfixture = {}\n",
                 entry.file,
                 "1".repeat(40),
                 entry.fixture
             ));
+            if let Some(manifest) = &entry.package_manifest {
+                let msha = self.sha_or_zero(manifest);
+                text.push_str(&format!(
+                    "package_manifest = \"{manifest}\"\npackage_manifest_sha256 = \"{msha}\"\n"
+                ));
+            }
+            if let Some(licenses) = &entry.package_licenses {
+                let lsha = self.sha_or_zero(licenses);
+                text.push_str(&format!(
+                    "package_licenses = \"{licenses}\"\npackage_licenses_sha256 = \"{lsha}\"\n"
+                ));
+            }
         }
         std::fs::write(self.lock_path(), text).expect("lock");
     }
 
-    pub fn options(&self, out: &str) -> BuildOptions {
+    pub fn options_for(&self, out: &str, target: Option<MediaTarget>) -> BuildOptions {
         BuildOptions {
             lock_path: self.lock_path(),
             out_dir: self.path(out),
             git_commit: COMMIT.into(),
+            target,
+            profile: DistributionProfile::OfflineFull,
+            esp_mib: None,
             zstd_level: 3,
             compress: false,
             lab_one_shot: None,
         }
     }
 
+    pub fn options(&self, out: &str) -> BuildOptions {
+        self.options_for(out, Some(MediaTarget::DualArch))
+    }
+
     pub fn build(&self, out: &str) -> sbm_media::Result<BuildResult> {
         assemble::build(&self.options(out))
+    }
+
+    pub fn build_for(&self, out: &str, target: MediaTarget) -> sbm_media::Result<BuildResult> {
+        assemble::build(&self.options_for(out, Some(target)))
     }
 }
 

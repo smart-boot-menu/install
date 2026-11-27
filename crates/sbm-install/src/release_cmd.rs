@@ -13,6 +13,7 @@ use clap::{Args, Subcommand, ValueEnum};
 
 use sbm_exec::{FaultInjection, InstallExecOptions};
 use sbm_media::lock::parse_arch;
+use sbm_media::metadata::RELEASE_MANIFEST_FILENAME;
 use sbm_media::safety::{open_regular_input, reject_device_path};
 use sbm_plan::{MediaCheck, verify_media};
 use sbm_release::{
@@ -74,7 +75,7 @@ impl From<CliChannel> for ReleaseChannel {
 
 #[derive(Debug, Args)]
 pub struct DevPublishArgs {
-    /// Path to `release-manifest.json`.
+    /// Path to `release-manifest.v1.json`.
     #[arg(long)]
     pub manifest: PathBuf,
     /// Optional extra target files (e.g. checksum sidecars or receipts).
@@ -101,7 +102,7 @@ pub struct ReleaseVerifyArgs {
     pub targets_dir: PathBuf,
     #[arg(long)]
     pub trusted_root: PathBuf,
-    #[arg(long, default_value = "release-manifest.json")]
+    #[arg(long, default_value = RELEASE_MANIFEST_FILENAME)]
     pub manifest_target: String,
     #[arg(long, value_enum, default_value = "production")]
     pub key_scope: CliKeyScope,
@@ -133,7 +134,7 @@ pub struct UpdatePlanArgs {
     /// Optional sha256sum sidecar file for the medium.
     #[arg(long)]
     pub sidecar: Option<PathBuf>,
-    /// Optional ReleaseManifest 1.1 JSON listing the medium.
+    /// Optional ReleaseManifest 1.1 JSON (`release-manifest.v1.json`) listing the medium.
     #[arg(long)]
     pub release_manifest: Option<PathBuf>,
     #[arg(long)]

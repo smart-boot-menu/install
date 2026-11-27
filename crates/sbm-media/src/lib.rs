@@ -16,11 +16,13 @@ pub mod io;
 pub mod lock;
 pub mod metadata;
 pub mod pe;
+pub mod profile;
 pub mod safety;
 pub mod verify;
 pub mod verity;
 
 pub use error::{MediaError, Result};
+pub use profile::{DistributionProfile, MediaTarget, ProfilePreset};
 
 /// Unit-test scratch space. It lives under the workspace `target/`, never in
 /// the system temporary directory, so every test artifact stays inside the

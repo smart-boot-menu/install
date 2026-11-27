@@ -17,6 +17,7 @@ use sbm_media::gpt::{self, GptPartition, Guid, types};
 use sbm_media::io::{MIB, Slice, sha256_file};
 use sbm_media::metadata::paths;
 use sbm_media::pe::{self, MACHINE_AARCH64, MACHINE_X86_64};
+use sbm_media::profile::{DistributionProfile, MediaTarget};
 use sbm_plan::esp_scan::SbmPresence;
 use sbm_plan::{
     InstallOptions, MediaCheck, SecureBootInput, UninstallOptions, discover, plan_install,
@@ -68,7 +69,7 @@ struct BuiltFixture {
 fn build_fixture_media(version: &str, epoch: i64, data_mib: u64) -> BuiltFixture {
     let dir = scratch_dir(&format!("media-{version}"));
     let mut lock = format!(
-        "schema = \"sbm-install.media-lock.v1\"\nrelease_version = \"{version}\"\nchannel = \"beta\"\nsource_date_epoch = {epoch}\nsbm_common_revision = \"57e9b3d4858ed89247cffd6cfe79039d9c1526ef\"\n"
+        "schema = \"sbm-install.media-lock.v1\"\nrelease_version = \"{version}\"\nchannel = \"beta\"\nsource_date_epoch = {epoch}\nsbm_common_revision = \"b3c77141504be71bfad6602d8df628f84f704c7b\"\n"
     );
     for (arch, tag, mach) in [
         (CpuArch::X86_64, "x86_64", MACHINE_X86_64),
@@ -108,6 +109,9 @@ fn build_fixture_media(version: &str, epoch: i64, data_mib: u64) -> BuiltFixture
         lock_path,
         out_dir: dir.path().join("out"),
         git_commit: COMMIT.into(),
+        target: Some(MediaTarget::X86_64),
+        profile: DistributionProfile::OfflineFull,
+        esp_mib: None,
         zstd_level: 3,
         compress: false,
         lab_one_shot: None,
@@ -305,7 +309,7 @@ fn tuf_dev_publish_verify_tamper_and_anti_rollback() {
         let p = entry.expect("entry").path();
         if p.file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(|n| n.ends_with("release-manifest.json"))
+            .is_some_and(|n| n.ends_with("release-manifest.v1.json"))
         {
             let mut bytes = fs::read(&p).expect("read target");
             bytes[0] ^= 0xFF;
@@ -313,7 +317,7 @@ fn tuf_dev_publish_verify_tamper_and_anti_rollback() {
             tampered = true;
         }
     }
-    assert!(tampered, "expected a release-manifest.json target file");
+    assert!(tampered, "expected a release-manifest.v1.json target file");
     let tamper_err = verify_tuf_release(
         &published_v2.metadata_dir,
         &published_v2.targets_dir,
@@ -518,4 +522,70 @@ fn ab_update_rollback_and_full_uninstall() {
         .root_dir()
         .open_file("EFI/BOOT/BOOTX64.EFI")
         .expect("bootx64");
+}
+
+#[test]
+fn tuf_publish_rejects_incomplete_manifest_and_compat_enforces_arch_and_sbat() {
+    let v1 = build_fixture_media("0.0.1", EPOCH_V1, 1);
+    let work = scratch_dir("tuf-validation");
+    let key_dir = work.path().join("dev-keys");
+
+    // Incomplete manifest (empty artifacts) must be refused before signing.
+    let bad_manifest = work.path().join("release-manifest.v1.json");
+    let mut val: serde_json::Value =
+        serde_json::from_slice(&fs::read(&v1.manifest_path).expect("read")).expect("json");
+    val["artifacts"] = serde_json::json!([]);
+    fs::write(&bad_manifest, serde_json::to_vec_pretty(&val).expect("ser")).expect("write");
+    let err = publish_dev_tuf(&DevTufPublishRequest {
+        manifest_path: bad_manifest,
+        extra_targets: vec![],
+        key_dir: key_dir.clone(),
+        out_dir: work.path().join("repo-bad"),
+        version: NonZeroU64::new(1).expect("nz"),
+    })
+    .expect_err("incomplete manifest must not be signed into TUF");
+    assert!(err.to_string().contains("artifact"), "{err}");
+
+    // Valid single-arch x86_64 manifest: compat accepts x86_64, rejects aarch64,
+    // enforces min_sbat_generation, and never claims production Secure Boot.
+    let manifest: sbm_types::ReleaseManifest =
+        serde_json::from_slice(&fs::read(&v1.manifest_path).expect("read")).expect("parse");
+
+    let mut ok_req = CompatRequest::for_arch(CpuArch::X86_64);
+    ok_req.allow_development_keys = true;
+    let ok = check_manifest_compat(&manifest, KeyScope::Development, &ok_req);
+    assert!(ok.compatible, "errors: {:?}", ok.errors);
+    assert!(!ok.secure_boot_production_claimed);
+    assert_eq!(ok.matched_artifacts.len(), 2);
+
+    // Fixture Core UKI lacks .sbat, so requesting min_sbat_generation = Some(1) must fail closed.
+    let mut sbat_req = ok_req.clone();
+    sbat_req.min_sbat_generation = Some(1);
+    let missing_sbat = check_manifest_compat(&manifest, KeyScope::Development, &sbat_req);
+    assert!(
+        !missing_sbat.compatible,
+        "missing sbat_generation must fail closed when a floor is set"
+    );
+
+    // When all EFI artifacts carry sbat_generation = 1 (as real 0.0.1 binaries do),
+    // floor 1 passes and floor 2 fails.
+    let mut with_sbat = manifest.clone();
+    for art in &mut with_sbat.artifacts {
+        art.sbat_generation = Some(1);
+    }
+    let sbat_ok = check_manifest_compat(&with_sbat, KeyScope::Development, &sbat_req);
+    assert!(sbat_ok.compatible, "errors: {:?}", sbat_ok.errors);
+
+    let mut high_sbat = ok_req.clone();
+    high_sbat.min_sbat_generation = Some(2);
+    let sbat_fail = check_manifest_compat(&with_sbat, KeyScope::Development, &high_sbat);
+    assert!(!sbat_fail.compatible, "generation 1 must fail floor 2");
+
+    let mut wrong_arch = CompatRequest::for_arch(CpuArch::Aarch64);
+    wrong_arch.allow_development_keys = true;
+    let arch_fail = check_manifest_compat(&manifest, KeyScope::Development, &wrong_arch);
+    assert!(
+        !arch_fail.compatible,
+        "x86_64-only manifest must not satisfy aarch64 request"
+    );
 }
