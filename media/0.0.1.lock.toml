@@ -1,10 +1,16 @@
-# Integrated release candidate for SBM 0.0.1 (REAL sbm-uefi + REAL sbm-core).
+# Final qualification candidate for SBM 0.0.1 (REAL sbm-uefi + REAL sbm-core).
 #
-# Both menus come from committed sbm-uefi binaries at the pinned revision.
-# Both Core disks are real Fedora 45 / mkosi sbm-core raw images built from
-# clean committed smart-boot-menu/sbm-core 50316131251bf10fda467fddccc70931978bdc21
-# (dm-verity verified, EROFS root, labwc + Iced sbm-ui + GParted via XWayland,
-# automatic tiny-skia fallback when wgpu lacks float16 shader capability).
+# Both menus come from clean committed smart-boot-menu/sbm-uefi@4bfb3ba6457a4f6625d13c6a1435f69f15b8d011
+# (Atkinson Hyperlegible Next/Mono vector typography, unified CPU renderer,
+# launch-time 1 MiB streaming SHA-256, 5 Spec 03 volatile EFI vars, UUIDv4
+# attempt confirmation, bound LocalBootRequest, SBAT + NX_COMPAT).
+#
+# Both Core disks are clean SBM_BUILD_PROFILE=release Fedora 45 / mkosi images
+# built from smart-boot-menu/sbm-core@960f11a5e748e30f105cd79cc648f0633af63138
+# against smart-boot-menu/sbm-common@abe3029c831f05d77d10cfb214a0c236903d00d9
+# (dm-verity verified EROFS root, zero dev sbm-smoke units, refcounted GParted
+# backing-disk RO protection, labwc + Iced sbm-ui + GParted via XWayland,
+# automatic tiny-skia software rendering fallback).
 #
 # Recommended targets (ADR-009 amendment):
 #   --arch x86_64    (primary recommended x86_64 UEFI medium)
@@ -16,42 +22,42 @@ release_version = "0.0.1"
 channel = "beta"
 profile = "offline-full"
 source_date_epoch = 1795651200
-sbm_common_revision = "b3c77141504be71bfad6602d8df628f84f704c7b"
+sbm_common_revision = "abe3029c831f05d77d10cfb214a0c236903d00d9"
 
 [menu.x86_64]
 path = "../build/inputs-0.0.1/sbm-uefi-x86_64.efi"
-sha256 = "40f55d0f1c864d6c813e428b049b68b0f1332f037413e80243a31d3c4c4c06cb"
+sha256 = "729ef70a39d016c00cf70a9a750632dfde5c00617af444aa41db9ccee48948a3"
 source = "smart-boot-menu/sbm-uefi"
-revision = "653012f4b3bf0351b23aede6001ca4ca1879a0af"
+revision = "4bfb3ba6457a4f6625d13c6a1435f69f15b8d011"
 version = "0.1.0"
-note = "artifacts/sbm-x86_64.efi at 653012f4b3bf0351b23aede6001ca4ca1879a0af (pending Agent 15 final UEFI update)"
+note = "artifacts/sbm-x86_64.efi at 4bfb3ba6457a (465,920 B, SBAT + NX_COMPAT, Atkinson typography)"
 
 [menu.aarch64]
 path = "../build/inputs-0.0.1/sbm-uefi-aarch64.efi"
-sha256 = "4a371d288ba6f7490b163d6892b64e46edbf12479b0d5b93008eabae290991f7"
+sha256 = "77fac1c2d3ad8e39f1f4932c99790b68e92cd0fed8ce28ee7efbeaeada244261"
 source = "smart-boot-menu/sbm-uefi"
-revision = "653012f4b3bf0351b23aede6001ca4ca1879a0af"
+revision = "4bfb3ba6457a4f6625d13c6a1435f69f15b8d011"
 version = "0.1.0"
-note = "artifacts/sbm-aarch64.efi at 653012f4b3bf0351b23aede6001ca4ca1879a0af (pending Agent 15 final UEFI update)"
+note = "artifacts/sbm-aarch64.efi at 4bfb3ba6457a (410,112 B, SBAT + NX_COMPAT, Atkinson typography)"
 
 [core.x86_64]
 path = "../build/inputs-0.0.1/sbm-core-x86-64.raw"
-sha256 = "fbfd9e5b9ad39d2fad7d853bd3634fc43eddb34ee4e48e6a06ffa2adff789a28"
+sha256 = "05cd737e76fa9cf9862e7bb679669c15e69a282da538bda772c4f3406a73297d"
 source = "smart-boot-menu/sbm-core"
-revision = "50316131251bf10fda467fddccc70931978bdc21"
+revision = "960f11a5e748e30f105cd79cc648f0633af63138"
 version = "0.1.0"
 fixture = false
 package_manifest = "../build/inputs-0.0.1/sbm-core-x86-64.manifest"
 package_manifest_sha256 = "d149b789ba901791330b6ce595af90e09e49abf89c2df50a8a16b08ba4b30133"
-note = "real mkosi sbm-core x86_64 disk image (Fedora 45, EROFS + dm-verity, labwc + Iced + GParted, 77.2 MiB UKI)"
+note = "clean release mkosi sbm-core x86_64 disk image (Fedora 45, EROFS + dm-verity, zero sbm-smoke, 77.2 MiB UKI)"
 
 [core.aarch64]
 path = "../build/inputs-0.0.1/sbm-core-arm64.raw"
-sha256 = "dd85499142edf6ea3b0a6e238d720c7c67360963165d78b85c6672adf443606d"
+sha256 = "4f4aa59380561a8d47c3536b8f3fd03d39508dada69f29268312c02bb500f82b"
 source = "smart-boot-menu/sbm-core"
-revision = "50316131251bf10fda467fddccc70931978bdc21"
+revision = "960f11a5e748e30f105cd79cc648f0633af63138"
 version = "0.1.0"
 fixture = false
 package_manifest = "../build/inputs-0.0.1/sbm-core-arm64.manifest"
 package_manifest_sha256 = "fa0ff107734f1e62799323bfb2a7e201d2a63b283f47c2b8d0e2e2b95ef72210"
-note = "real mkosi sbm-core arm64 disk image (Fedora 45, EROFS + dm-verity, labwc + Iced + GParted, 71.1 MiB UKI)"
+note = "clean release mkosi sbm-core arm64 disk image (Fedora 45, EROFS + dm-verity, zero sbm-smoke, 71.1 MiB UKI)"
