@@ -9,7 +9,8 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Write};
 
-use fatfs::{FatType, FileSystem, FormatVolumeOptions, FsOptions, TimeProvider};
+pub use fatfs::FatType;
+use fatfs::{FileSystem, FormatVolumeOptions, FsOptions, TimeProvider};
 use serde::Serialize;
 
 use crate::error::{MediaError, Result};

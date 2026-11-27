@@ -64,64 +64,103 @@ struct SharedMedia {
 fn shared_media() -> &'static SharedMedia {
     static MEDIA: OnceLock<SharedMedia> = OnceLock::new();
     MEDIA.get_or_init(|| {
-        // Reuse a single deterministic directory rather than a `TempDir` inside
-        // `OnceLock`, which Rust never drops at exit and would otherwise leak a
-        // fresh sparse medium on every test run.
-        let dir = scratch_root().join("shared-media");
-        if dir.exists() {
-            std::fs::remove_dir_all(&dir).expect("clean prior shared-media");
-        }
-        std::fs::create_dir_all(&dir).expect("create shared-media");
-        let mut lock = format!(
-            "schema = \"sbm-install.media-lock.v1\"\nrelease_version = \"0.0.1\"\nchannel = \"beta\"\nsource_date_epoch = {EPOCH}\nsbm_common_revision = \"57e9b3d4858ed89247cffd6cfe79039d9c1526ef\"\n"
-        );
-        for (arch, tag, mach) in [
-            (CpuArch::X86_64, "x86_64", MACHINE_X86_64),
-            (CpuArch::Aarch64, "aarch64", MACHINE_AARCH64),
-        ] {
-            let menu_name = format!("menu-{tag}.efi");
-            let menu_path = dir.join(&menu_name);
-            std::fs::write(&menu_path, menu_efi(mach)).expect("menu");
-            let menu_sha = sha256_file(&File::open(&menu_path).expect("open")).expect("hash");
-            lock.push_str(&format!(
-                "\n[menu.{tag}]\npath = \"{menu_name}\"\nsha256 = \"{menu_sha}\"\nsource = \"smart-boot-menu/install-tests\"\nrevision = \"{}\"\nversion = \"0.0.1\"\nfixture = false\n",
-                "1".repeat(40)
-            ));
+        // Reuse a single deterministic, immutable fixture medium across runs
+        // and across concurrent test processes (e.g. `cargo-nextest`). Build
+        // into a private staging directory and atomically publish into place.
+        let dir = scratch_root().join("shared-media-v1");
+        let raw_path = dir.join("out/sbm-0.0.1-uefi-dualarch-fixture.raw");
+        let sidecar_path = PathBuf::from(format!("{}.sha256", raw_path.display()));
+        let manifest_path = dir.join("out/release-manifest.json");
+        let ready = || raw_path.is_file() && sidecar_path.is_file() && manifest_path.is_file();
 
-            let core_name = format!("core-{tag}.raw");
-            let core_path = dir.join(&core_name);
-            fixture::build_core_fixture(
-                &CoreFixtureSpec {
-                    arch,
-                    base_efi: fixture::synthetic_efi_app(mach),
-                    version: "0.0.1-fixture".into(),
-                    source_date_epoch: EPOCH,
-                    data_mib: 1,
-                },
-                &core_path,
-            )
-            .expect("core fixture");
-            let core_sha = sha256_file(&File::open(&core_path).expect("open")).expect("hash");
-            lock.push_str(&format!(
-                "\n[core.{tag}]\npath = \"{core_name}\"\nsha256 = \"{core_sha}\"\nsource = \"smart-boot-menu/install-tests\"\nrevision = \"{}\"\nversion = \"0.0.1\"\nfixture = true\n",
-                "1".repeat(40)
-            ));
+        if !ready() {
+            let lock_file = scratch_root().join("shared-media-v1.lock");
+            let mut acquired = false;
+            for _ in 0..600 {
+                if ready() {
+                    break;
+                }
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&lock_file)
+                {
+                    Ok(_) => {
+                        acquired = true;
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    Err(e) => panic!("create shared-media lock: {e}"),
+                }
+            }
+            if acquired && !ready() {
+                let stage = scratch_dir("shared-media-stage");
+                let sdir = stage.path();
+                let mut lock = format!(
+                    "schema = \"sbm-install.media-lock.v1\"\nrelease_version = \"0.0.1\"\nchannel = \"beta\"\nsource_date_epoch = {EPOCH}\nsbm_common_revision = \"57e9b3d4858ed89247cffd6cfe79039d9c1526ef\"\n"
+                );
+                for (arch, tag, mach) in [
+                    (CpuArch::X86_64, "x86_64", MACHINE_X86_64),
+                    (CpuArch::Aarch64, "aarch64", MACHINE_AARCH64),
+                ] {
+                    let menu_name = format!("menu-{tag}.efi");
+                    let menu_path = sdir.join(&menu_name);
+                    std::fs::write(&menu_path, menu_efi(mach)).expect("menu");
+                    let menu_sha =
+                        sha256_file(&File::open(&menu_path).expect("open")).expect("hash");
+                    lock.push_str(&format!(
+                        "\n[menu.{tag}]\npath = \"{menu_name}\"\nsha256 = \"{menu_sha}\"\nsource = \"smart-boot-menu/install-tests\"\nrevision = \"{}\"\nversion = \"0.0.1\"\nfixture = false\n",
+                        "1".repeat(40)
+                    ));
+
+                    let core_name = format!("core-{tag}.raw");
+                    let core_path = sdir.join(&core_name);
+                    fixture::build_core_fixture(
+                        &CoreFixtureSpec {
+                            arch,
+                            base_efi: fixture::synthetic_efi_app(mach),
+                            version: "0.0.1-fixture".into(),
+                            source_date_epoch: EPOCH,
+                            data_mib: 1,
+                        },
+                        &core_path,
+                    )
+                    .expect("core fixture");
+                    let core_sha =
+                        sha256_file(&File::open(&core_path).expect("open")).expect("hash");
+                    lock.push_str(&format!(
+                        "\n[core.{tag}]\npath = \"{core_name}\"\nsha256 = \"{core_sha}\"\nsource = \"smart-boot-menu/install-tests\"\nrevision = \"{}\"\nversion = \"0.0.1\"\nfixture = true\n",
+                        "1".repeat(40)
+                    ));
+                }
+                let lock_path = sdir.join("media.lock.toml");
+                std::fs::write(&lock_path, lock).expect("lock");
+                let _built = assemble::build(&BuildOptions {
+                    lock_path,
+                    out_dir: sdir.join("out"),
+                    git_commit: COMMIT.into(),
+                    zstd_level: 3,
+                    compress: false,
+                    lab_one_shot: None,
+                })
+                .expect("build fixture medium");
+                if dir.exists() {
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+                let persisted = stage.keep();
+                std::fs::rename(&persisted, &dir).expect("publish shared-media");
+            }
+            if acquired {
+                let _ = std::fs::remove_file(&lock_file);
+            }
         }
-        let lock_path = dir.join("media.lock.toml");
-        std::fs::write(&lock_path, lock).expect("lock");
-        let built = assemble::build(&BuildOptions {
-            lock_path,
-            out_dir: dir.join("out"),
-            git_commit: COMMIT.into(),
-            zstd_level: 3,
-            compress: false,
-            lab_one_shot: None,
-        })
-        .expect("build fixture medium");
+        assert!(ready(), "shared-media not ready at {}", dir.display());
         SharedMedia {
-            raw_path: built.raw.clone(),
-            sidecar_path: PathBuf::from(format!("{}.sha256", built.raw.display())),
-            manifest_path: built.release_manifest,
+            raw_path,
+            sidecar_path,
+            manifest_path,
         }
     })
 }
