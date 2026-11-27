@@ -17,7 +17,7 @@ use sbm_media::gpt::{self, GptPartition, Guid, types};
 use sbm_media::io::{MIB, Slice, sha256_file};
 use sbm_media::metadata::paths;
 use sbm_media::pe::{self, MACHINE_AARCH64, MACHINE_X86_64};
-use sbm_media::profile::{DistributionProfile, MediaTarget};
+use sbm_media::profile::MediaTarget;
 use sbm_plan::esp_scan::SbmPresence;
 use sbm_plan::{
     InstallOptions, MediaCheck, SecureBootInput, UninstallOptions, discover, plan_install,
@@ -110,7 +110,7 @@ fn build_fixture_media(version: &str, epoch: i64, data_mib: u64) -> BuiltFixture
         out_dir: dir.path().join("out"),
         git_commit: COMMIT.into(),
         target: Some(MediaTarget::X86_64),
-        profile: DistributionProfile::OfflineFull,
+        profile: None,
         esp_mib: None,
         zstd_level: 3,
         compress: false,

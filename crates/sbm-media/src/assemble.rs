@@ -51,8 +51,9 @@ pub struct BuildOptions {
     /// `None` resolves via [`MediaLock::resolve_default_target`] (single-arch
     /// lockfile target, lockfile `default_target`, or native host architecture).
     pub target: Option<MediaTarget>,
-    /// Declarative distribution profile preset (defaults to `offline-full`).
-    pub profile: DistributionProfile,
+    /// Optional declarative distribution profile preset override.
+    /// When `None`, uses the lockfile's `profile` or defaults to `offline-full`.
+    pub profile: Option<DistributionProfile>,
     /// Optional ESP size floor override in MiB (cannot go below Spec 03 floor).
     pub esp_mib: Option<u64>,
     pub zstd_level: i32,
@@ -311,11 +312,10 @@ fn load_inputs(opts: &BuildOptions) -> Result<Loaded> {
         Some(t) => t,
         None => lock.resolve_default_target()?,
     };
-    let profile = if opts.profile == DistributionProfile::OfflineFull {
-        lock.profile.unwrap_or(DistributionProfile::OfflineFull)
-    } else {
-        opts.profile
-    };
+    let profile = opts
+        .profile
+        .or(lock.profile)
+        .unwrap_or(DistributionProfile::OfflineFull);
     let preset = ProfilePreset::resolve(profile, target, opts.esp_mib.or(lock.esp_mib))?;
 
     // Verify the lock contains every architecture required by the target before reading bytes.

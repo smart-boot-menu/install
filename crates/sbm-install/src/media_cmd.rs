@@ -74,8 +74,9 @@ pub struct BuildArgs {
     #[arg(long)]
     pub arch: Option<String>,
     /// ADR-012 distribution profile preset (0.0.1 supports `offline-full`).
-    #[arg(long, default_value = "offline-full")]
-    pub profile: String,
+    /// Overrides the lockfile's `profile` when explicitly supplied.
+    #[arg(long)]
+    pub profile: Option<String>,
     /// Optional minimum ESP size override in MiB (cannot go below Spec 03 floor).
     #[arg(long)]
     pub esp_mib: Option<u64>,
@@ -220,12 +221,17 @@ fn list_profiles(json: bool) -> Result<()> {
 
 fn build(args: BuildArgs) -> Result<()> {
     let target = parse_target_opt(args.arch.as_deref())?;
-    let profile = DistributionProfile::parse(&args.profile).with_context(|| {
-        format!(
-            "unknown --profile {:?}; run `sbm-install media profiles` to list valid presets",
-            args.profile
-        )
-    })?;
+    let profile = args
+        .profile
+        .as_deref()
+        .map(|raw| {
+            DistributionProfile::parse(raw).with_context(|| {
+                format!(
+                    "unknown --profile {raw:?}; run `sbm-install media profiles` to list valid presets"
+                )
+            })
+        })
+        .transpose()?;
     let result = assemble::build(&BuildOptions {
         lock_path: args.lock,
         out_dir: args.out_dir,
@@ -374,9 +380,11 @@ fn verify_cmd(args: VerifyArgs) -> Result<()> {
                 .with_context(|| {
                     format!("release manifest missing sbm-uefi artifact for {}", a.arch)
                 })?;
-            if uefi.sha256 != a.menu_sha256 {
+            if uefi.sha256 != a.menu_sha256 || uefi.size_bytes != a.menu_bytes {
                 bail!(
-                    "release manifest sbm-uefi digest for {} differs from image",
+                    "release manifest sbm-uefi digest or size ({} vs {}) for {} differs from image",
+                    uefi.size_bytes,
+                    a.menu_bytes,
                     a.arch
                 );
             }
@@ -390,9 +398,11 @@ fn verify_cmd(args: VerifyArgs) -> Result<()> {
                         a.arch
                     )
                 })?;
-            if uki.sha256 != a.uki_sha256 {
+            if uki.sha256 != a.uki_sha256 || uki.size_bytes != a.uki_bytes {
                 bail!(
-                    "release manifest sbm-core-uki digest for {} differs from image",
+                    "release manifest sbm-core-uki digest or size ({} vs {}) for {} differs from image",
+                    uki.size_bytes,
+                    a.uki_bytes,
                     a.arch
                 );
             }

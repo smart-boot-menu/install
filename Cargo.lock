@@ -998,7 +998,7 @@ dependencies = [
 [[package]]
 name = "sbm-protocol"
 version = "0.1.0"
-source = "git+https://github.com/smart-boot-menu/sbm-common?rev=b3c77141504be71bfad6602d8df628f84f704c7b#b3c77141504be71bfad6602d8df628f84f704c7b"
+source = "git+https://github.com/smart-boot-menu/sbm-common?rev=abe3029c831f05d77d10cfb214a0c236903d00d9#abe3029c831f05d77d10cfb214a0c236903d00d9"
 dependencies = [
  "sbm-types",
  "serde",
@@ -1030,7 +1030,7 @@ dependencies = [
 [[package]]
 name = "sbm-types"
 version = "0.1.0"
-source = "git+https://github.com/smart-boot-menu/sbm-common?rev=b3c77141504be71bfad6602d8df628f84f704c7b#b3c77141504be71bfad6602d8df628f84f704c7b"
+source = "git+https://github.com/smart-boot-menu/sbm-common?rev=abe3029c831f05d77d10cfb214a0c236903d00d9#abe3029c831f05d77d10cfb214a0c236903d00d9"
 dependencies = [
  "serde",
 ]

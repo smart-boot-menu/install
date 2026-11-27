@@ -15,7 +15,7 @@ use sbm_media::assemble::{self, BuildOptions, BuildResult};
 use sbm_media::fixture::{self, CoreFixtureSpec};
 use sbm_media::io::{read_vec_at, sha256_file, write_at};
 use sbm_media::pe::{self, MACHINE_AARCH64, MACHINE_X86_64};
-use sbm_media::profile::{DistributionProfile, MediaTarget};
+use sbm_media::profile::MediaTarget;
 use sbm_types::CpuArch;
 
 pub const EPOCH: i64 = 1_795_651_200;
@@ -183,7 +183,7 @@ impl World {
             out_dir: self.path(out),
             git_commit: COMMIT.into(),
             target,
-            profile: DistributionProfile::OfflineFull,
+            profile: None,
             esp_mib: None,
             zstd_level: 3,
             compress: false,

@@ -265,7 +265,7 @@ fn deferred_adr012_profiles_fail_closed() {
             &format!("out-{}", profile.as_str()),
             Some(MediaTarget::X86_64),
         );
-        opts.profile = profile;
+        opts.profile = Some(profile);
         let err = sbm_media::assemble::build(&opts).expect_err("deferred profile must fail");
         assert!(
             err.to_string().contains("ADR-012") && err.to_string().contains("offline-full"),

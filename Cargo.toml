@@ -17,8 +17,8 @@ repository = "https://github.com/smart-boot-menu/install"
 
 [workspace.dependencies]
 # Shared contracts on smart-boot-menu/sbm-common main (merged PR #1, ReleaseManifest 1.1).
-sbm-types = { git = "https://github.com/smart-boot-menu/sbm-common", rev = "b3c77141504be71bfad6602d8df628f84f704c7b" }
-sbm-protocol = { git = "https://github.com/smart-boot-menu/sbm-common", rev = "b3c77141504be71bfad6602d8df628f84f704c7b" }
+sbm-types = { git = "https://github.com/smart-boot-menu/sbm-common", rev = "abe3029c831f05d77d10cfb214a0c236903d00d9" }
+sbm-protocol = { git = "https://github.com/smart-boot-menu/sbm-common", rev = "abe3029c831f05d77d10cfb214a0c236903d00d9" }
 
 anyhow = "1"
 aws-lc-rs = "1"

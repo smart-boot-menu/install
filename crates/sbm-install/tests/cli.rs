@@ -10,7 +10,7 @@ use sbm_media::fixture::{self, CoreFixtureSpec};
 use sbm_media::gpt::{self, GptPartition, Guid, types};
 use sbm_media::io::sha256_file;
 use sbm_media::pe::{self, MACHINE_AARCH64, MACHINE_X86_64};
-use sbm_media::profile::{DistributionProfile, MediaTarget};
+use sbm_media::profile::MediaTarget;
 use sbm_types::CpuArch;
 
 const EPOCH: i64 = 1_795_651_200;
@@ -85,7 +85,7 @@ fn cli_inspect_plan_exec_install_uninstall_and_restore() {
         out_dir: dir.path().join("out"),
         git_commit: COMMIT.into(),
         target: Some(MediaTarget::X86_64),
-        profile: DistributionProfile::OfflineFull,
+        profile: None,
         esp_mib: None,
         zstd_level: 3,
         compress: false,

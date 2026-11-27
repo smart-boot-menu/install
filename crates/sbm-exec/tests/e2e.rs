@@ -18,7 +18,7 @@ use sbm_media::fixture::{self, CoreFixtureSpec};
 use sbm_media::gpt::{self, GptPartition, Guid, types};
 use sbm_media::io::{MIB, Slice, read_vec_at, sha256_file, sha256_range, write_at};
 use sbm_media::pe::{self, MACHINE_AARCH64, MACHINE_X86_64};
-use sbm_media::profile::{DistributionProfile, MediaTarget};
+use sbm_media::profile::MediaTarget;
 use sbm_plan::detect::Content;
 use sbm_plan::esp_scan::{LoaderKind, SbmPresence};
 use sbm_plan::{
@@ -143,7 +143,7 @@ fn shared_media() -> &'static SharedMedia {
                     out_dir: sdir.join("out"),
                     git_commit: COMMIT.into(),
                     target: Some(MediaTarget::DualArch),
-                    profile: DistributionProfile::OfflineFull,
+                    profile: None,
                     esp_mib: None,
                     zstd_level: 3,
                     compress: false,
@@ -1361,7 +1361,7 @@ fn single_arch_media_verification_and_tampered_manifest_rejection() {
         out_dir: dir.path().join("out"),
         git_commit: COMMIT.into(),
         target: Some(MediaTarget::Aarch64),
-        profile: DistributionProfile::OfflineFull,
+        profile: None,
         esp_mib: None,
         zstd_level: 3,
         compress: false,

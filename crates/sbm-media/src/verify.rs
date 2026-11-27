@@ -44,7 +44,9 @@ pub struct VerifyOptions {
 pub struct ArchReport {
     pub arch: String,
     pub menu_sha256: String,
+    pub menu_bytes: u64,
     pub uki_sha256: String,
+    pub uki_bytes: u64,
     pub roothash: String,
     pub root_partuuid: String,
     pub verity_partuuid: String,
@@ -429,7 +431,9 @@ pub fn verify_image(path: &Path, opts: &VerifyOptions) -> Result<VerifyReport> {
         arches.push(ArchReport {
             arch: name.into(),
             menu_sha256: sha256_hex(&menu),
+            menu_bytes: menu.len() as u64,
             uki_sha256: uki_sha,
+            uki_bytes: uki.len() as u64,
             roothash: uki_info.roothash.clone(),
             root_partuuid: root.unique_guid.to_string(),
             verity_partuuid: hash.unique_guid.to_string(),
