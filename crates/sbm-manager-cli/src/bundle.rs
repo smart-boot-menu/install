@@ -87,6 +87,9 @@ pub struct BundleSelection {
     pub tools: Vec<String>,
     pub logos: Vec<String>,
     pub default_theme: String,
+    /// Opt-in colored surfaces and accent for the UEFI menu and Recovery Linux.
+    #[serde(default)]
+    pub color_tint: bool,
     pub cache_policy: String,
     /// `"cloud"` (default, 10s cloud check -> fallback OS) or `"local"` (bypass cloud, local timer).
     #[serde(default = "default_boot_mode")]
@@ -132,6 +135,7 @@ impl Default for BundleSelection {
             ],
             logos: Vec::new(),
             default_theme: "dark".to_string(),
+            color_tint: false,
             cache_policy: "usb-only".to_string(),
             boot_mode: default_boot_mode(),
             cloud_timeout_seconds: default_cloud_timeout(),
@@ -625,6 +629,7 @@ pub fn apply_bundle_to_esp_root(
         "hardware_logos": bundled_ids,
         "qoi_logos_cached": qoi_logos_cached,
         "default_theme": selection.default_theme,
+        "color_tint": selection.color_tint,
         "cache_policy": selection.cache_policy,
         "boot_mode": if selection.boot_mode.trim().is_empty() { default_boot_mode() } else { selection.boot_mode.trim().to_string() },
         "cloud_timeout_seconds": selection.cloud_timeout_seconds,
@@ -838,6 +843,7 @@ mod tests {
             tools: vec!["sbm-core-base".to_string(), "gparted".to_string()],
             logos: vec!["test-cpu".to_string()],
             default_theme: "dark".to_string(),
+            color_tint: false,
             cache_policy: "usb-only".to_string(),
             boot_mode: "cloud".to_string(),
             cloud_timeout_seconds: 10,
@@ -860,6 +866,7 @@ mod tests {
         let bundle_txt =
             fs::read_to_string(esp_root.path().join("EFI/SBM/bundle.json")).expect("read");
         assert!(bundle_txt.contains("\"ui\": \"hardware-detailed\""));
+        assert!(bundle_txt.contains("\"color_tint\": false"));
     }
 
     #[test]

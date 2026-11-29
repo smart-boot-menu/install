@@ -16,7 +16,7 @@ use crate::model::{
 };
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -43,6 +43,7 @@ pub struct FlashOptions {
     pub eject_after: bool,
     /// Optional declarative bundle (profile, tools, hardware logos, preferences) written to ESP after verify.
     pub bundle: Option<BundleSelection>,
+    pub dev_trust: Option<sbm_protocol::TrustKeySet>,
     /// Optional staging directory for applying the bundle during `--target-file` simulation tests.
     pub bundle_out_dir: Option<PathBuf>,
 }
@@ -273,6 +274,17 @@ fn is_raw_device_fsync_not_applicable(err: &io::Error) -> bool {
 }
 
 /// Execute the complete flash -> sync -> verify -> bundle -> eject workflow.
+fn write_dev_trust(esp: &Path, trust: &sbm_protocol::TrustKeySet) -> Result<()> {
+    let bytes = sbm_verify::encode_capped(trust, sbm_protocol::TRUST_KEYS_MAX_BYTES)?;
+    let dir = esp.join("EFI/SBM/trust");
+    fs::create_dir_all(&dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+    file.write_all(&bytes)?;
+    file.as_file().sync_all()?;
+    file.persist(dir.join("dev-keys.json"))?;
+    Ok(())
+}
+
 pub fn run_flash(opts: FlashOptions, sink: &mut EventSink) -> Result<FlashReceipt> {
     let start_total = Instant::now();
     let started_at = current_local_timestamp();
@@ -646,7 +658,16 @@ pub fn run_flash(opts: FlashOptions, sink: &mut EventSink) -> Result<FlashReceip
                 ),
             });
             let esp_mount = disks::mount_esp_partition(disk)?;
-            let summary = bundle::apply_bundle_to_esp_root(&esp_mount, selection)?;
+            let summary = (|| {
+                let summary = bundle::apply_bundle_to_esp_root(&esp_mount, selection)?;
+                if let Some(trust) = &opts.dev_trust {
+                    write_dev_trust(&esp_mount, trust)?;
+                }
+                Ok::<_, anyhow::Error>(summary)
+            })();
+            let unmount = disks::unmount_disk(disk);
+            let summary = summary?;
+            unmount?;
             sink.emit(&FlashEvent::Log {
                 message: format!(
                     "Wrote {} and {} verified logo(s) ({} B) to `{}`.",
@@ -656,7 +677,6 @@ pub fn run_flash(opts: FlashOptions, sink: &mut EventSink) -> Result<FlashReceip
                     esp_mount.display()
                 ),
             });
-            disks::unmount_disk(disk)?;
             Some(summary)
         } else if let Some(out_dir) = &opts.bundle_out_dir {
             sink.emit(&FlashEvent::Stage {
@@ -667,6 +687,9 @@ pub fn run_flash(opts: FlashOptions, sink: &mut EventSink) -> Result<FlashReceip
                 ),
             });
             let summary = bundle::apply_bundle_to_esp_root(out_dir, selection)?;
+            if let Some(trust) = &opts.dev_trust {
+                write_dev_trust(out_dir, trust)?;
+            }
             Some(summary)
         } else {
             None
@@ -825,6 +848,7 @@ mod tests {
                 verify_readback: true,
                 eject_after: false,
                 bundle: Some(BundleSelection::default()),
+                dev_trust: None,
                 bundle_out_dir: Some(bundle_stage.clone()),
             },
             &mut sink,
@@ -868,6 +892,7 @@ mod tests {
                 verify_readback: true,
                 eject_after: false,
                 bundle: None,
+                dev_trust: None,
                 bundle_out_dir: None,
             },
             &mut sink,

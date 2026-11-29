@@ -451,7 +451,7 @@ fn write_remote_config_at(
             api_port,
             auth_token: raw_token,
             auth_token_sha256: token_sha256,
-            ssh_user: "root".to_string(),
+            ssh_user: "sbm".to_string(),
             ssh_host_key_persistent: ssh_enabled,
             ssh_identity_file: identity_file,
             wifi_ssid: wifi_ssid.map(ToOwned::to_owned),
@@ -724,6 +724,34 @@ pub fn save_screenshot(host: &str, port: u16, token: &str, out: &Path) -> Result
     file.persist_noclobber(out)
         .with_context(|| format!("Could not save `{}`", out.display()))?;
     Ok(())
+}
+
+pub fn component_request(
+    host: &str,
+    port: u16,
+    token: &str,
+    action: Option<&str>,
+    content_type: &str,
+    body: &[u8],
+) -> Result<LanApiResponse> {
+    ensure!(
+        !token.is_empty(),
+        "A paired stick or LAN bearer token is required"
+    );
+    let (method, path) = match action {
+        Some(action) => ("POST", format!("/v1/components/{action}")),
+        None => ("GET", "/v1/components".to_owned()),
+    };
+    send_http_bytes(
+        host,
+        port,
+        method,
+        &path,
+        Some(token),
+        content_type,
+        &[],
+        body,
+    )
 }
 
 pub fn ota_status(host: &str, port: u16, token: &str) -> Result<LanApiResponse> {

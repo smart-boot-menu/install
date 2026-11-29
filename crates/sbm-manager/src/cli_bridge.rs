@@ -339,6 +339,7 @@ pub struct FlashRequest {
     pub verify_readback: bool,
     pub eject_after: bool,
     pub bundle: BundleSelection,
+    pub enroll_dev_key: bool,
     pub error_report_dir: PathBuf,
 }
 
@@ -463,6 +464,12 @@ pub fn format_standalone_command(cli: &Path, req: &FlashRequest) -> String {
     }
     parts.push(shell_quote(&cli.display().to_string()));
     parts.extend(args.iter().map(|a| shell_quote(a)));
+    if req.enroll_dev_key {
+        parts.push(format!(
+            "--dev-trust-json \"$({} component trust-export)\"",
+            shell_quote(&cli.display().to_string())
+        ));
+    }
     parts.join(" ")
 }
 
@@ -520,6 +527,20 @@ impl ActiveFlashJob {
         } else {
             None
         };
+        let dev_trust = if req.enroll_dev_key {
+            let out = Command::new(cli)
+                .args(["component", "trust-export"])
+                .output()?;
+            if !out.status.success() {
+                anyhow::bail!(
+                    "Could not export developer trust: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            Some(String::from_utf8(out.stdout)?)
+        } else {
+            None
+        };
         let req = &request;
         let normalized_disk = normalize_macos_disk_id(&req.disk_id)?;
         let _ = fs::create_dir_all(&req.error_report_dir);
@@ -541,7 +562,10 @@ impl ActiveFlashJob {
         })?;
 
         let standalone_command = format_standalone_command(cli, req);
-        let args = build_flash_args(req, Some(&events_path), true)?;
+        let mut args = build_flash_args(req, Some(&events_path), true)?;
+        if let Some(trust) = dev_trust {
+            args.extend(["--dev-trust-json".to_owned(), trust]);
+        }
 
         #[cfg(target_os = "macos")]
         let child = {
@@ -701,6 +725,7 @@ mod tests {
             verify_readback: true,
             eject_after: true,
             bundle,
+            enroll_dev_key: false,
             error_report_dir: PathBuf::from("/tmp/reports"),
         };
         let cmd = format_standalone_command(Path::new("sbm-manager-cli"), &req);

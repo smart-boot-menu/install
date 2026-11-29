@@ -34,8 +34,29 @@ pub(super) fn available() -> Result<bool> {
     Ok(Path::new(IMAGE).try_exists()?)
 }
 
+/// Identify the staged image file without reading it, so replacing the image
+/// invalidates files staged from the previous one.
+pub(super) fn key() -> Result<String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let meta = fs::metadata(IMAGE)?;
+    let sidecar = fs::read(SIDECAR).map(|bytes| digest(&bytes)).ok();
+    Ok(format!(
+        "image {} {} {} {}.{} {}.{} {}",
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+        sidecar.unwrap_or_default()
+    ))
+}
+
 pub(super) fn boot_files(stage: &Path, profile: Profile) -> Result<BootFiles> {
     let path = Path::new(IMAGE);
+    progress("Verifying the staged install image");
     let input = open_regular_input(path)?;
     ensure!(input.size <= 1024 * MIB, "Install image exceeds 1 GiB");
     let verified = verify_media(
@@ -76,6 +97,7 @@ pub(super) fn boot_files(stage: &Path, profile: Profile) -> Result<BootFiles> {
         root_filesystem: None,
         artifacts: vec![(MENU.into(), digest(&menu))],
         source_image: None,
+        loader_scope: None,
     };
     if profile == Profile::Full {
         for (name, bytes) in [

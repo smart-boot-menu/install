@@ -8,6 +8,8 @@ use iced::{Background, Border, Color, Theme};
 pub struct Appearance {
     pub dark: bool,
     pub high_contrast: bool,
+    /// Opt-in cool tint for surfaces and the accent. Off keeps the window black and white.
+    pub tinted: bool,
 }
 
 impl Default for Appearance {
@@ -15,6 +17,7 @@ impl Default for Appearance {
         Self {
             dark: true,
             high_contrast: false,
+            tinted: false,
         }
     }
 }
@@ -30,6 +33,19 @@ impl Appearance {
     }
 
     pub fn muted_color(self) -> Color {
+        if !self.tinted {
+            return if self.dark {
+                if self.high_contrast {
+                    Color::from_rgb8(0xE8, 0xE8, 0xE8)
+                } else {
+                    Color::from_rgb8(0xA3, 0xA3, 0xA3)
+                }
+            } else if self.high_contrast {
+                Color::from_rgb8(0x22, 0x22, 0x22)
+            } else {
+                Color::from_rgb8(0x5C, 0x5C, 0x5C)
+            };
+        }
         match (self.dark, self.high_contrast) {
             (true, false) => Color::from_rgb8(0x9A, 0xA6, 0xB2),
             (false, false) => Color::from_rgb8(0x52, 0x5E, 0x69),
@@ -39,6 +55,13 @@ impl Appearance {
     }
 
     pub fn surface_color(self) -> Color {
+        if !self.tinted {
+            return if self.dark {
+                Color::from_rgb8(0x16, 0x16, 0x16)
+            } else {
+                Color::from_rgb8(0xFF, 0xFF, 0xFF)
+            };
+        }
         match (self.dark, self.high_contrast) {
             (true, false) => Color::from_rgb8(0x17, 0x1D, 0x26),
             (false, false) => Color::from_rgb8(0xFF, 0xFF, 0xFF),
@@ -48,6 +71,13 @@ impl Appearance {
     }
 
     pub fn elevated_surface_color(self) -> Color {
+        if !self.tinted {
+            return if self.dark {
+                Color::from_rgb8(0x22, 0x22, 0x22)
+            } else {
+                Color::from_rgb8(0xF2, 0xF2, 0xF2)
+            };
+        }
         match (self.dark, self.high_contrast) {
             (true, false) => Color::from_rgb8(0x1E, 0x26, 0x33),
             (false, false) => Color::from_rgb8(0xE8, 0xEE, 0xF5),
@@ -57,6 +87,19 @@ impl Appearance {
     }
 
     pub fn border_color(self) -> Color {
+        if !self.tinted {
+            return if self.high_contrast {
+                if self.dark {
+                    Color::from_rgb8(0xFF, 0xFF, 0xFF)
+                } else {
+                    Color::from_rgb8(0x00, 0x00, 0x00)
+                }
+            } else if self.dark {
+                Color::from_rgb8(0x3A, 0x3A, 0x3A)
+            } else {
+                Color::from_rgb8(0xD4, 0xD4, 0xD4)
+            };
+        }
         match (self.dark, self.high_contrast) {
             (true, false) => Color::from_rgb8(0x2A, 0x34, 0x44),
             (false, false) => Color::from_rgb8(0xD0, 0xD8, 0xE2),
@@ -66,6 +109,27 @@ impl Appearance {
     }
 
     pub fn palette(self) -> Palette {
+        if !self.tinted {
+            return if self.dark {
+                Palette {
+                    background: Color::from_rgb8(0x00, 0x00, 0x00),
+                    text: Color::from_rgb8(0xFF, 0xFF, 0xFF),
+                    primary: Color::from_rgb8(0xFF, 0xFF, 0xFF),
+                    success: Color::from_rgb8(0x3D, 0xDC, 0x97),
+                    warning: Color::from_rgb8(0xE6, 0xB4, 0x50),
+                    danger: Color::from_rgb8(0xFF, 0x5D, 0x5D),
+                }
+            } else {
+                Palette {
+                    background: Color::from_rgb8(0xFF, 0xFF, 0xFF),
+                    text: Color::from_rgb8(0x00, 0x00, 0x00),
+                    primary: Color::from_rgb8(0x11, 0x11, 0x11),
+                    success: Color::from_rgb8(0x0D, 0x7A, 0x4F),
+                    warning: Color::from_rgb8(0x9A, 0x67, 0x00),
+                    danger: Color::from_rgb8(0xC5, 0x22, 0x1F),
+                }
+            };
+        }
         match (self.dark, self.high_contrast) {
             (true, false) => Palette {
                 background: Color::from_rgb8(0x10, 0x14, 0x1A),

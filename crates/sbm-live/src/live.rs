@@ -1,3 +1,4 @@
+mod components;
 mod maintenance;
 mod ota;
 mod resize;
@@ -13,7 +14,9 @@ use std::process::Command;
 use anyhow::{Context, Result, bail, ensure};
 use sbm_media::{core_input, gpt, pe, verity};
 use sbm_protocol::{RecoveryManifest, format_uuid_v4};
-use sbm_types::{CpuArch, DiskBus, DiskIdentity, StorageOp, StorageOperationPlan};
+use sbm_types::{
+    ComponentId, CpuArch, DiskBus, DiskIdentity, KeyScope, StorageOp, StorageOperationPlan,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -33,7 +36,7 @@ const SSH_HOST_KEY: &str = "EFI/sbm/ssh_host_ed25519_key";
 const MIB: u64 = 1 << 20;
 
 #[derive(Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     Inspect,
     StageOta {
@@ -59,24 +62,30 @@ enum Request {
     Prepare {
         disk_id: String,
         profile: Profile,
-        #[serde(flatten)]
-        options: InstallOptions,
+        esp: Option<gpt::Guid>,
+        #[serde(default)]
+        new_esp: bool,
+        placement: Option<Placement>,
+        expected_partition_table_sha256: Option<String>,
+        #[serde(default)]
+        carry_dev_components: bool,
     },
     Apply {
         plan_id: String,
         bitlocker_ack: bool,
         #[serde(default)]
         backup_ack: bool,
+        #[serde(default)]
+        dev_components_ack: bool,
     },
 }
 
-#[derive(Deserialize)]
 struct InstallOptions {
     esp: Option<gpt::Guid>,
-    #[serde(default)]
     new_esp: bool,
     placement: Option<Placement>,
     expected_partition_table_sha256: Option<String>,
+    carry_dev_components: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,6 +125,10 @@ struct Plan {
     source_data_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_image: Option<source_image::Root>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    carryover_files: Vec<components::CarryoverFile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    dev_components: Vec<String>,
 }
 
 fn text(value: &Value, key: &str) -> String {
@@ -138,6 +151,16 @@ fn command(bin: &str, args: &[&str]) -> Result<String> {
 
 fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
+}
+
+/// Name the running step. The Recovery Linux UI shows it while it waits for
+/// this process.
+fn progress(step: &str) {
+    let path = Path::new(RUN).join("install-progress");
+    let temp = path.with_extension("tmp");
+    if fs::write(&temp, step).is_ok() {
+        let _ = fs::rename(temp, path);
+    }
 }
 
 fn sync_write(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -434,6 +457,25 @@ fn partition_path(disk: &Disk, part: &gpt::GptPartition) -> Result<String> {
 }
 
 fn with_esp<T>(dev: &str, writable: bool, task: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+    let device = fs::read_to_string(device_sysfs(dev)?.join("dev"))?;
+    let mounts = fs::read_to_string("/proc/self/mountinfo")?;
+    for line in mounts.lines() {
+        let mut fields = line.split_whitespace();
+        if fields.nth(2) != Some(device.trim()) {
+            continue;
+        }
+        let mount = fields.nth(1).context("Invalid ESP mountpoint")?;
+        let flags = fields.next().context("Missing ESP mount options")?;
+        ensure!(
+            matches!(mount, "/efi" | "/boot")
+                && line
+                    .split_once(" - ")
+                    .is_some_and(|(_, tail)| tail.starts_with("vfat "))
+                && (!writable || flags.split(',').any(|flag| flag == "rw")),
+            "ESP is already mounted at {mount} with incompatible settings"
+        );
+        return task(Path::new(mount));
+    }
     let mount = tempfile::tempdir_in(RUN)?;
     let path = mount.path().to_str().context("Invalid mount path")?;
     let options = if writable {
@@ -452,17 +494,23 @@ fn with_esp<T>(dev: &str, writable: bool, task: impl FnOnce(&Path) -> Result<T>)
 }
 
 fn esp_free(root: &Path) -> Result<u64> {
-    let df = command(
-        "df",
-        &["-Pk", root.to_str().context("Invalid ESP mount path")?],
-    )?;
-    let kib: u64 = df
-        .lines()
-        .nth(1)
-        .and_then(|line| line.split_whitespace().nth(3))
-        .context("Could not read available ESP space")?
-        .parse()?;
-    kib.checked_mul(1024).context("Invalid ESP capacity")
+    let stats = rustix::fs::statvfs(root)?;
+    stats
+        .f_bavail
+        .checked_mul(stats.f_frsize)
+        .context("Invalid ESP capacity")
+}
+
+fn runtime_lock(name: &str) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(Path::new(RUN).join(name))?;
+    file.try_lock()
+        .with_context(|| format!("Another operation is using {name}"))?;
+    Ok(file)
 }
 
 fn esp_inspect(disk: &Disk, part: &gpt::GptPartition) -> Result<Value> {
@@ -520,6 +568,7 @@ fn random_uuid() -> Result<String> {
     Ok(format_uuid_v4(bytes))
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 struct BootFiles {
     release_version: String,
     roothash: Option<String>,
@@ -527,6 +576,18 @@ struct BootFiles {
     root_filesystem: Option<String>,
     artifacts: Vec<(String, String)>,
     source_image: Option<source_image::Root>,
+    #[serde(default)]
+    loader_scope: Option<KeyScope>,
+}
+
+const FALLBACK_MENU: &str = "EFI/BOOT/BOOTX64.EFI";
+
+fn source_loader(root: &Path) -> &'static str {
+    if root.join(ota::ACTIVE_RECEIPT).is_file() || root.join(RECEIPT).is_file() {
+        MENU
+    } else {
+        FALLBACK_MENU
+    }
 }
 
 fn boot_files(stage: &Path, usb: &Disk, profile: Profile) -> Result<BootFiles> {
@@ -545,19 +606,31 @@ fn boot_files(stage: &Path, usb: &Disk, profile: Profile) -> Result<BootFiles> {
             .find(|file| file.path.eq_ignore_ascii_case(name))
             .with_context(|| format!("{name} is missing from the USB media inventory"))?;
         ensure!(entry.size <= 192 * MIB, "Source file is too large");
-        let source = if name == "EFI/BOOT/BOOTX64.EFI" && root.join(ota::ACTIVE_RECEIPT).is_file() {
-            root.join(MENU)
+        let source = if name == FALLBACK_MENU {
+            root.join(source_loader(root))
         } else {
             root.join(&entry.path)
         };
-        let bytes = fs::read(source)?;
+        let bytes = components::read_bounded(&source, entry.size as usize)?
+            .with_context(|| format!("Missing source file {name}"))?;
         ensure!(
             bytes.len() as u64 == entry.size && digest(&bytes) == entry.sha256,
             "{name} does not match the USB media inventory. Use a verified full image as the install source."
         );
         Ok(bytes)
     };
-    let menu = copied("EFI/BOOT/BOOTX64.EFI")?;
+    let (menu, loader_scope) = match copied(FALLBACK_MENU) {
+        Ok(bytes) => (bytes, None),
+        Err(inventory_error) => {
+            let (bytes, scope) = components::verified_loader(root, source_loader(root))
+                .with_context(|| {
+                    format!(
+                        "The boot loader failed media inventory verification: {inventory_error:#}"
+                    )
+                })?;
+            (bytes, Some(scope))
+        }
+    };
     let _ = pe::require_efi_app(&menu, CpuArch::X86_64, "Smart Boot Menu")?;
     sync_write(&stage.join("menu.efi"), &menu)?;
     let mut files = vec![(MENU.into(), digest(&menu))];
@@ -569,6 +642,7 @@ fn boot_files(stage: &Path, usb: &Disk, profile: Profile) -> Result<BootFiles> {
             root_filesystem: None,
             artifacts: files,
             source_image: None,
+            loader_scope,
         });
     }
 
@@ -610,7 +684,9 @@ fn boot_files(stage: &Path, usb: &Disk, profile: Profile) -> Result<BootFiles> {
             && superblock.data_bytes() <= root_part.size(),
         "Unsupported Recovery Linux verity geometry"
     );
+    progress("Verifying Recovery Linux on the USB drive");
     command("veritysetup", &["verify", &data, &hash, &info.roothash])?;
+    progress("Building integrity data for the internal drive");
     let tree = stage.join("verity.img");
     let tree_path = tree.to_str().context("Invalid staging path")?;
     let blocks = (superblock.data_bytes() / 4096).to_string();
@@ -685,7 +761,171 @@ fn boot_files(stage: &Path, usb: &Disk, profile: Profile) -> Result<BootFiles> {
             .map(|part| part.filesystem.clone()),
         artifacts: files,
         source_image: None,
+        loader_scope,
     })
+}
+
+/// Boot files for one profile, staged once per install source.
+///
+/// Staging a full install reads the whole Recovery Linux root to build a new
+/// verity tree, which takes seconds. None of it depends on the target disk or
+/// placement, so every preview after the first reuses these files and only
+/// recomputes the partition plan.
+#[derive(Serialize, Deserialize)]
+struct StagedFiles {
+    source: String,
+    files: BootFiles,
+    digests: Vec<(String, String)>,
+}
+
+fn stage_cache(profile: Profile) -> PathBuf {
+    Path::new(RUN).join(match profile {
+        Profile::Full => "install-stage-full",
+        Profile::UefiOnly => "install-stage-uefi-only",
+    })
+}
+
+fn source_key(usb: &Disk) -> Result<String> {
+    if source_image::available()? {
+        return source_image::key();
+    }
+    let esp = Path::new(USB);
+    let media = fs::read(esp.join("EFI/sbm/media.json"))?;
+    let root = fs::read_to_string(format!("{RUN}/root-source"))?;
+    let mut component_state = Sha256::new();
+    let backing =
+        components::read_bounded(&Path::new(RUN).join("backing-disk-identity.json"), 4096)?;
+    for (path, cap) in [
+        (components::ARCH_LEDGER, sbm_protocol::ARCH_LEDGER_MAX_BYTES),
+        (
+            components::COMMON_LEDGER,
+            sbm_protocol::COMMON_LEDGER_MAX_BYTES,
+        ),
+        (components::BOOT_SIG, sbm_protocol::MANIFEST_MAX_BYTES),
+        (components::DEV_KEYS, sbm_protocol::TRUST_KEYS_MAX_BYTES),
+    ] {
+        component_state.update(path.as_bytes());
+        if let Some(bytes) = components::read_bounded(&esp.join(path), cap)? {
+            component_state.update(Sha256::digest(bytes));
+        }
+    }
+    if let Some(bytes) = components::read_bounded(
+        &esp.join(format!("{}.new", components::BOOT_SIG)),
+        sbm_protocol::MANIFEST_MAX_BYTES,
+    )? {
+        component_state.update(Sha256::digest(bytes));
+    }
+    if let Some(backing) = backing {
+        component_state.update(Sha256::digest(backing));
+    }
+    Ok(format!(
+        "usb {} {} {} {}",
+        usb.identity.stable_id,
+        root.trim(),
+        digest(&media),
+        hex::encode(component_state.finalize()),
+    ))
+}
+
+fn guid_in_use(disks: &[Disk], id: &gpt::Guid) -> bool {
+    let id = id.to_string();
+    disks
+        .iter()
+        .flat_map(|d| &d.children)
+        .any(|p| p.guid.eq_ignore_ascii_case(&id))
+}
+
+fn staged_boot_files(
+    disks: &[Disk],
+    usb: &Disk,
+    profile: Profile,
+) -> Result<(PathBuf, StagedFiles)> {
+    let cache = stage_cache(profile);
+    let source = source_key(usb)?;
+    if let Some(staged) = reusable_stage(&cache, &source, disks) {
+        return Ok((cache, staged));
+    }
+    if cache.try_exists()? {
+        fs::remove_dir_all(&cache)?;
+    }
+    progress("Reading the install files");
+    let temp = tempfile::Builder::new()
+        .prefix("sbm-stage-")
+        .tempdir_in(RUN)?;
+    let files = if source_image::available()? {
+        source_image::boot_files(temp.path(), profile)?
+    } else {
+        boot_files(temp.path(), usb, profile)?
+    };
+    ensure!(
+        source_key(usb)? == source,
+        "The install source changed while it was being checked. Preview the install again."
+    );
+    let mut digests = Vec::new();
+    for entry in fs::read_dir(temp.path())? {
+        let path = entry?.path();
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("Invalid staged filename")?;
+        digests.push((name.to_owned(), digest(&fs::read(&path)?)));
+    }
+    let staged = StagedFiles {
+        source,
+        files,
+        digests,
+    };
+    sync_write(
+        &temp.path().join("stage.json"),
+        &serde_json::to_vec(&staged)?,
+    )?;
+    fs::rename(temp.path(), &cache)?;
+    Ok((cache, staged))
+}
+
+fn reusable_stage(cache: &Path, source: &str, disks: &[Disk]) -> Option<StagedFiles> {
+    let staged: StagedFiles =
+        serde_json::from_slice(&fs::read(cache.join("stage.json")).ok()?).ok()?;
+    if staged.source != source {
+        return None;
+    }
+    // Partition identities derive from the root hash. Once an install (even an
+    // interrupted one) uses them, the next install needs a new verity tree.
+    if let Some(hash) = &staged.files.roothash {
+        let (data, tree) = verity::partuuids_from_roothash(hash)?;
+        if guid_in_use(disks, &data) || guid_in_use(disks, &tree) {
+            return None;
+        }
+    }
+    staged
+        .digests
+        .iter()
+        .all(|(name, sha256)| {
+            fs::read(cache.join(name)).is_ok_and(|bytes| digest(&bytes) == *sha256)
+        })
+        .then_some(staged)
+}
+
+/// A new preview supersedes the earlier ones, so only the newest unapplied
+/// plan stays in RAM. Plans claimed by `apply` keep their directory.
+fn discard_superseded_plans(current: &str) -> Result<()> {
+    for entry in fs::read_dir(RUN)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let superseded = name
+            .strip_prefix("install-plan-")
+            .is_some_and(|id| id != current && entry.path().join("plan.json").is_file());
+        // Only this process creates these, under the install lock, so any
+        // left behind belong to an installer that was killed.
+        let abandoned = name.starts_with("sbm-install-") || name.starts_with("sbm-stage-");
+        if (superseded || abandoned) && entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 fn allocate(
@@ -765,9 +1005,13 @@ fn prepare(
     ensure!(!disks.iter().any(|d| d.path != disk.path && d.identity.gpt_disk_guid == disk.identity.gpt_disk_guid), "Duplicate GPT disk GUID");
 
     let plan_id = random_uuid()?;
+    let (cache, staged) = staged_boot_files(disks, usb, profile)?;
     let stage = tempfile::Builder::new()
         .prefix("sbm-install-")
         .tempdir_in(RUN)?;
+    for (name, _) in &staged.digests {
+        fs::hard_link(cache.join(name), stage.path().join(name))?;
+    }
     let BootFiles {
         release_version,
         roothash,
@@ -775,16 +1019,46 @@ fn prepare(
         root_filesystem,
         mut artifacts,
         source_image,
-    } = if source_image::available()? {
-        source_image::boot_files(stage.path(), profile)?
+        loader_scope,
+    } = staged.files;
+    let mut copy_loader_manifest = loader_scope.is_some();
+    if loader_scope == Some(KeyScope::Dev) && !options.carry_dev_components {
+        replace_dev_loader(stage.path(), &mut artifacts)?;
+        copy_loader_manifest = false;
+    }
+    let (carryover_files, dev_components) = if source_image::available()? {
+        (Vec::new(), Vec::new())
     } else {
-        boot_files(stage.path(), usb, profile)?
+        let esp = Path::new(USB);
+        let (mut files, dev_components) = components::collect(
+            esp,
+            source_loader(esp),
+            profile,
+            options.carry_dev_components,
+            None,
+        )?;
+        if !copy_loader_manifest {
+            files.retain(|file| file.path != components::BOOT_SIG);
+        } else {
+            ensure!(
+                files.iter().any(|file| file.path == components::BOOT_SIG),
+                "The signed source boot loader changed. Review a new plan."
+            );
+        }
+        let staged = files
+            .into_iter()
+            .map(|file| file.stage(stage.path()))
+            .collect::<Result<Vec<_>>>()?;
+        (staged, dev_components)
     };
     if profile == Profile::Full {
         stage_remote_settings(stage.path(), &mut artifacts)?;
     }
-    let esp_bytes = fs::metadata(stage.path().join("menu.efi"))?.len()
-        + fs::metadata(stage.path().join("recovery.efi")).map_or(0, |m| m.len())
+    let esp_bytes = artifacts
+        .iter()
+        .map(|(name, _)| Ok(fs::metadata(stage.path().join(stage_name(name)?))?.len()))
+        .sum::<Result<u64>>()?
+        + carryover_files.iter().map(|file| file.size).sum::<u64>()
         + MIB;
     let mut existing = None;
     for part in table.by_type(gpt::types::esp()) {
@@ -814,7 +1088,7 @@ fn prepare(
     let mut needs = Vec::new();
     if existing.is_none() {
         needs.push((
-            256 * MIB,
+            (256 * MIB).max(esp_bytes + 193 * MIB),
             gpt::types::esp(),
             random_uuid()?.parse().map_err(anyhow::Error::msg)?,
             "SBM ESP",
@@ -840,15 +1114,10 @@ fn prepare(
             attrs,
         ));
     }
-    for (_, _, id, _, _) in &needs {
-        ensure!(
-            !disks
-                .iter()
-                .flat_map(|d| &d.children)
-                .any(|p| p.guid.eq_ignore_ascii_case(&id.to_string())),
-            "Generated PARTUUID already exists"
-        );
-    }
+    ensure!(
+        !needs.iter().any(|need| guid_in_use(disks, &need.2)),
+        "Generated PARTUUID already exists"
+    );
     let created = allocate(&table, &needs, options.placement)?;
     let esp = existing
         .or_else(|| created.first().cloned())
@@ -905,12 +1174,17 @@ fn prepare(
         roothash,
         source_data_bytes,
         source_image,
+        carryover_files,
+        dev_components,
     };
     sync_write(&stage.path().join("plan.json"), &serde_json::to_vec(&plan)?)?;
     fs::rename(
         stage.path(),
         Path::new(RUN).join(format!("install-plan-{plan_id}")),
     )?;
+    if let Err(err) = discard_superseded_plans(&plan_id) {
+        eprintln!("Remove superseded install previews: {err:#}");
+    }
     let mut report = serde_json::to_value(&plan)?;
     let mut formats = BTreeMap::new();
     for part in &table.partitions {
@@ -955,7 +1229,9 @@ fn inspect(disks: &[Disk], bitlocker: bool) -> Value {
             Err(err) => json!({"disk": disk, "blocked": err.to_string()}),
         }
     }).collect();
-    json!({"disks": items, "bitlocker": bitlocker})
+    let allow_dev_components =
+        components::Base::read(Path::new("/")).is_ok_and(|base| !base.release.production_trust);
+    json!({"disks": items, "bitlocker": bitlocker, "allow_dev_components": allow_dev_components})
 }
 
 fn stage_name(name: &str) -> Result<&'static str> {
@@ -968,6 +1244,34 @@ fn stage_name(name: &str) -> Result<&'static str> {
         SSH_HOST_KEY => Ok("ssh_host_ed25519_key"),
         _ => bail!("Invalid staged filename"),
     }
+}
+
+fn replace_dev_loader(stage: &Path, artifacts: &mut [(String, String)]) -> Result<()> {
+    let esp = Path::new(USB);
+    let media: sbm_media::metadata::MediaDescription =
+        serde_json::from_slice(&fs::read(esp.join("EFI/sbm/media.json"))?)?;
+    let inventory = media
+        .files
+        .iter()
+        .find(|file| file.path.eq_ignore_ascii_case(FALLBACK_MENU))
+        .context("The source media has no base loader inventory")?;
+    let previous = esp.join(format!("{}.prev", source_loader(esp)));
+    let message = "The base loader is unavailable. Use a verified full image or explicitly carry the dev-signed loader.";
+    let bytes = components::read_bounded(&previous, ComponentId::UefiBoot.max_bytes() as usize)?
+        .context(message)?;
+    let hash = digest(&bytes);
+    ensure!(
+        bytes.len() as u64 == inventory.size && hash == inventory.sha256,
+        "{message}"
+    );
+    fs::remove_file(stage.join("menu.efi"))?;
+    sync_write(&stage.join("menu.efi"), &bytes)?;
+    let (_, expected) = artifacts
+        .iter_mut()
+        .find(|(path, _)| path == MENU)
+        .context("Missing loader in staged artifacts")?;
+    *expected = hash;
+    Ok(())
 }
 
 fn stage_remote_settings(stage: &Path, artifacts: &mut Vec<(String, String)>) -> Result<()> {
@@ -1029,7 +1333,14 @@ fn copy_payload(source: impl Read, dest: &str, bytes: u64) -> Result<()> {
     Ok(())
 }
 
-fn apply(disks: &[Disk], id: &str, bitlocker: bool, ack: bool, backup_ack: bool) -> Result<Value> {
+fn apply(
+    disks: &[Disk],
+    id: &str,
+    bitlocker: bool,
+    ack: bool,
+    backup_ack: bool,
+    dev_components_ack: bool,
+) -> Result<Value> {
     ensure!(sbm_protocol::is_uuid_v4(id), "Invalid operation ID");
     if resize::prepared(id) {
         return resize::apply(disks, id, backup_ack);
@@ -1040,8 +1351,17 @@ fn apply(disks: &[Disk], id: &str, bitlocker: bool, ack: bool, backup_ack: bool)
     {
         return maintenance::apply(disks, id, bitlocker, ack);
     }
+    let _bootnext = runtime_lock("bootnext.lock")?;
     let dir = Path::new(RUN).join(format!("install-plan-{id}"));
+    ensure!(
+        dir.join("plan.json").is_file(),
+        "This install preview is no longer current. Review the new plan."
+    );
     let plan: Plan = serde_json::from_slice(&fs::read(dir.join("plan.json"))?)?;
+    ensure!(
+        plan.dev_components.is_empty() || dev_components_ack,
+        "Confirm carrying development-signed components before applying this plan"
+    );
     ensure!(
         plan.storage.plan_id == id && plan.bitlocker == bitlocker && (!bitlocker || ack),
         "Confirmation is stale or lacks BitLocker acknowledgement"
@@ -1068,16 +1388,16 @@ fn apply(disks: &[Disk], id: &str, bitlocker: bool, ack: bool, backup_ack: bool)
             "Staged artifact changed"
         );
     }
-    for part in &plan.created {
-        let id = part.unique_guid.to_string();
-        ensure!(
-            !disks
-                .iter()
-                .flat_map(|d| &d.children)
-                .any(|p| p.guid.eq_ignore_ascii_case(&id)),
-            "A planned PARTUUID is already in use"
-        );
+    for file in &plan.carryover_files {
+        file.read_verified(&dir)?;
     }
+    ensure!(
+        !plan
+            .created
+            .iter()
+            .any(|part| guid_in_use(disks, &part.unique_guid)),
+        "A planned PARTUUID is already in use"
+    );
     let source = if plan.roothash.is_some() {
         let root = if let Some(image) = &plan.source_image {
             image.open(plan.source_data_bytes)?
@@ -1098,6 +1418,7 @@ fn apply(disks: &[Disk], id: &str, bitlocker: bool, ack: bool, backup_ack: bool)
         let path = partition_path(&disk, &plan.esp)?;
         with_esp(&path, false, |root| check_target_esp(root, &dir, &plan))?;
     }
+    progress("Saving a backup of the partition table to the USB drive");
     let backup = Path::new(USB)
         .join("EFI/sbm/state/install-transactions")
         .join(id);
@@ -1117,6 +1438,11 @@ fn apply(disks: &[Disk], id: &str, bitlocker: bool, ack: bool, backup_ack: bool)
     )?;
     File::open(backup.parent().context("Missing backup parent")?)?.sync_all()?;
     fs::rename(dir.join("plan.json"), dir.join("applied-plan.json"))?;
+    if plan.roothash.is_some() {
+        // This install takes the partition identities derived from the staged
+        // root hash; the next preview must stage a new verity tree.
+        let _ = fs::remove_dir_all(stage_cache(Profile::Full));
+    }
 
     let result = (|| -> Result<()> {
         if !plan.created.is_empty() {
@@ -1135,6 +1461,7 @@ fn apply(disks: &[Disk], id: &str, bitlocker: bool, ack: bool, backup_ack: bool)
                 }
             }
             args.push(disk.path.clone());
+            progress("Creating partitions");
             command(
                 "sgdisk",
                 &args.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -1162,6 +1489,7 @@ fn apply(disks: &[Disk], id: &str, bitlocker: bool, ack: bool, backup_ack: bool)
         check_idle(&disk)?;
         let esp_path = partition_path(&disk, &plan.esp)?;
         if plan.created.contains(&plan.esp) {
+            progress("Formatting the new EFI partition");
             command("mkfs.fat", &["-F", "32", "-n", "SBM", &esp_path])?;
         }
         if let Some(hash) = &plan.roothash {
@@ -1178,14 +1506,17 @@ fn apply(disks: &[Disk], id: &str, bitlocker: bool, ack: bool, backup_ack: bool)
             let data = partition_path(&disk, root)?;
             let hash_dev = partition_path(&disk, tree)?;
             let root_file = source.context("Missing verified source root")?;
+            progress("Copying Recovery Linux to the internal drive");
             copy_payload(root_file, &data, plan.source_data_bytes)?;
             let tree_file = dir.join("verity.img");
             let tree = File::open(tree_file)?;
             let tree_size = tree.metadata()?.len();
             copy_payload(tree, &hash_dev, tree_size)?;
+            progress("Verifying the copy");
             command("veritysetup", &["verify", &data, &hash_dev, hash])?;
         }
 
+        progress("Writing Smart Boot Menu files");
         with_esp(&esp_path, false, |root| check_target_esp(root, &dir, &plan))?;
         with_esp(&esp_path, true, |root| {
             fs::create_dir_all(root.join("EFI"))?;
@@ -1201,9 +1532,20 @@ fn apply(disks: &[Disk], id: &str, bitlocker: bool, ack: bool, backup_ack: bool)
                     "ESP readback differs"
                 );
             }
+            for file in &plan.carryover_files {
+                let dest = root.join(&file.path);
+                fs::create_dir_all(dest.parent().context("Missing ESP carryover parent")?)?;
+                let bytes = file.read_verified(&dir)?;
+                sync_write(&dest, &bytes)?;
+                ensure!(
+                    digest(&fs::read(dest)?) == file.sha256,
+                    "ESP carryover readback differs"
+                );
+            }
             Ok(())
         })?;
         let esp_number = plan.esp.number.to_string();
+        progress("Adding Smart Boot Menu to the UEFI boot order");
         command(
             "efibootmgr",
             &[
@@ -1260,7 +1602,12 @@ fn check_target_esp(root: &Path, staged: &Path, plan: &Plan) -> Result<()> {
         .artifacts
         .iter()
         .map(|(name, _)| Ok(fs::metadata(staged.join(stage_name(name)?))?.len()))
-        .sum::<Result<u64>>()?;
+        .sum::<Result<u64>>()?
+        + plan
+            .carryover_files
+            .iter()
+            .map(|file| file.size)
+            .sum::<u64>();
     ensure!(
         esp_free(root)? >= total + 193 * MIB,
         "ESP free space changed"
@@ -1292,15 +1639,17 @@ pub fn run() -> Result<()> {
         Path::new("/sbin/sbm-init").exists() && Path::new("/sys/firmware/efi/efivars").is_dir(),
         "Requires UEFI Recovery Linux"
     );
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(format!("{RUN}/internal-install.lock"))?;
-    lock.try_lock()
-        .context("An internal install operation is already running")?;
+    let _install = runtime_lock("internal-install.lock")?;
     let request: Request = serde_json::from_reader(io::stdin().lock())?;
+    fs::create_dir_all(Path::new(RUN).join("components"))?;
+    let _components = runtime_lock("components/mutation.lock")?;
+    let _boot_esp = runtime_lock("boot-esp.lock")?;
+    if matches!(request, Request::StageOta { .. } | Request::FullOta { .. }) {
+        ensure!(
+            !Path::new(RUN).join("lan-revoked").exists(),
+            "LAN access has been revoked"
+        );
+    }
     let (disks, bitlocker) = disk_inventory()?;
     let response = match request {
         Request::Inspect => inspect(&disks, bitlocker),
@@ -1329,13 +1678,37 @@ pub fn run() -> Result<()> {
         Request::Prepare {
             disk_id,
             profile,
-            options,
-        } => prepare(&disks, &disk_id, profile, options, bitlocker)?,
+            esp,
+            new_esp,
+            placement,
+            expected_partition_table_sha256,
+            carry_dev_components,
+        } => prepare(
+            &disks,
+            &disk_id,
+            profile,
+            InstallOptions {
+                esp,
+                new_esp,
+                placement,
+                expected_partition_table_sha256,
+                carry_dev_components,
+            },
+            bitlocker,
+        )?,
         Request::Apply {
             plan_id,
             bitlocker_ack,
             backup_ack,
-        } => apply(&disks, &plan_id, bitlocker, bitlocker_ack, backup_ack)?,
+            dev_components_ack,
+        } => apply(
+            &disks,
+            &plan_id,
+            bitlocker,
+            bitlocker_ack,
+            backup_ack,
+            dev_components_ack,
+        )?,
     };
     println!("{}", serde_json::to_string(&response)?);
     Ok(())

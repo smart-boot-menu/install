@@ -11,10 +11,12 @@ anyhow.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 fatfs.workspace = true
 hex.workspace = true
+rustix = { version = "1.1", features = ["fs"] }
 sbm-media.workspace = true
 sbm-plan.workspace = true
 sbm-types.workspace = true
 sbm-protocol.workspace = true
+sbm-verify.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

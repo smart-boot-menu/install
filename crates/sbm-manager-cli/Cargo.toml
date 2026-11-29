@@ -21,10 +21,14 @@ clap.workspace = true
 hex.workspace = true
 png = "0.18"
 qoi = "0.4"
+sbm-protocol.workspace = true
+sbm-types.workspace = true
+sbm-verify = { workspace = true, features = ["sign"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 zstd.workspace = true
+zeroize = "1.8"
 
 tempfile.workspace = true
 

@@ -19,9 +19,10 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/smart-boot-menu/install"
 
 [workspace.dependencies]
-# Shared contracts on smart-boot-menu/sbm-common main (merged PR #1, ReleaseManifest 1.1).
-sbm-types = { git = "https://github.com/smart-boot-menu/sbm-common", rev = "abe3029c831f05d77d10cfb214a0c236903d00d9" }
-sbm-protocol = { git = "https://github.com/smart-boot-menu/sbm-common", rev = "abe3029c831f05d77d10cfb214a0c236903d00d9" }
+# Shared contracts on smart-boot-menu/sbm-common main (signed components).
+sbm-types = { git = "https://github.com/smart-boot-menu/sbm-common", rev = "36a096be16395151eb7b67fb0d5a46730bcc1934" }
+sbm-protocol = { git = "https://github.com/smart-boot-menu/sbm-common", rev = "36a096be16395151eb7b67fb0d5a46730bcc1934" }
+sbm-verify = { git = "https://github.com/smart-boot-menu/sbm-common", rev = "36a096be16395151eb7b67fb0d5a46730bcc1934" }
 
 anyhow = "1"
 aws-lc-rs = "1"
@@ -33,7 +34,7 @@ iced = { version = "0.14", features = ["tokio"] }
 jiff = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10"
+sha2 = "0.11"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "macros"] }

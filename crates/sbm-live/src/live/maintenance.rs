@@ -47,6 +47,83 @@ fn receipt_backup(id: &str) -> Result<PathBuf> {
         .join(id))
 }
 
+fn component_directory(relative: &str) -> bool {
+    matches!(
+        relative,
+        "efi/sbm/components"
+            | "efi/sbm/components/common"
+            | "efi/sbm/components/common/logos"
+            | "efi/sbm/components/x86_64"
+            | "efi/sbm/components/aarch64"
+            | "efi/sbm/trust"
+            | "efi/sbm/cache"
+            | "efi/sbm/cache/logos"
+    )
+}
+
+fn component_file(relative: &str) -> bool {
+    use sbm_types::is_valid_asset_name;
+    let relative = relative.trim_end_matches(".tmp").trim_end_matches(".new");
+    if matches!(
+        relative,
+        "efi/sbm/sbm-x86_64.efi.prev"
+            | "efi/sbm/sbm-aa64.efi.prev"
+            | "efi/sbm/bundle.json"
+            | "efi/sbm/bundle.json.prev"
+            | "efi/sbm/trust/dev-keys.json"
+            | "efi/sbm/components/common/ledger.json"
+            | "efi/sbm/components/common/uefi-bundle.sig.json"
+            | "efi/sbm/components/common/uefi-bundle.prev.sig.json"
+    ) {
+        return true;
+    }
+    if let Some(file) = relative.strip_prefix("efi/sbm/cache/logos/") {
+        return file
+            .strip_suffix(".qoi")
+            .or_else(|| file.strip_suffix(".qoi.prev"))
+            .is_some_and(is_valid_asset_name);
+    }
+    if let Some(file) = relative.strip_prefix("efi/sbm/components/common/logos/") {
+        return file
+            .strip_suffix(".prev.sig.json")
+            .or_else(|| file.strip_suffix(".sig.json"))
+            .is_some_and(is_valid_asset_name);
+    }
+    let Some(file) = relative
+        .strip_prefix("efi/sbm/components/x86_64/")
+        .or_else(|| relative.strip_prefix("efi/sbm/components/aarch64/"))
+    else {
+        return false;
+    };
+    if matches!(
+        file,
+        "ledger.json" | "quarantine.json" | "uefi-ui.trial.armed" | "uefi-ui.boot-state.json"
+    ) {
+        return true;
+    }
+    ComponentId::LINUX.into_iter().any(|id| {
+        file.strip_prefix(id.as_str()).is_some_and(|suffix| {
+            matches!(
+                suffix,
+                ".bin" | ".prev.bin" | ".sig.json" | ".prev.sig.json"
+            )
+        })
+    }) || ["uefi-boot", "uefi-ui"].into_iter().any(|id| {
+        file.strip_prefix(id).is_some_and(|suffix| {
+            matches!(
+                suffix,
+                ".efi"
+                    | ".prev.efi"
+                    | ".sig.json"
+                    | ".prev.sig.json"
+                    | ".trial.efi"
+                    | ".trial.sig.json"
+                    | ".trial.meta.json"
+            )
+        })
+    })
+}
+
 fn check_files(root: &Path, receipt: &Receipt, partial: bool) -> Result<()> {
     let sbm = root.join("EFI/sbm");
     if !sbm.try_exists()? && partial {
@@ -62,7 +139,8 @@ fn check_files(root: &Path, receipt: &Receipt, partial: bool) -> Result<()> {
                 .to_str()
                 .context("Invalid ESP filename")?;
             let relative = relative.to_ascii_lowercase();
-            if item.file_type()?.is_dir() {
+            let kind = item.file_type()?;
+            if kind.is_dir() {
                 let known = [
                     "efi/sbm/recovery",
                     "efi/sbm/recovery/slot-a",
@@ -72,21 +150,25 @@ fn check_files(root: &Path, receipt: &Receipt, partial: bool) -> Result<()> {
                 ];
                 ensure!(
                     known.contains(&relative.as_str())
+                        || component_directory(&relative)
                         || ["efi/sbm/state/", "efi/sbm/handoff/", "efi/sbm/logs/"]
                             .iter()
                             .any(|prefix| relative.starts_with(prefix)),
                     "Unknown directory {relative} under EFI/sbm"
                 );
                 pending.push(item_path);
-            } else if let Some((_, hash)) = receipt
+            } else if !kind.is_file() {
+                bail!("Unknown file type for {relative} under EFI/sbm");
+            } else if let Some((name, hash)) = receipt
                 .files
                 .iter()
                 .find(|(name, _)| name.eq_ignore_ascii_case(&relative))
             {
-                ensure!(
-                    digest(&fs::read(&item_path)?) == *hash,
-                    "Installed file {relative} changed"
-                );
+                if digest(&fs::read(&item_path)?) != *hash {
+                    ensure!(name == MENU, "Installed file {relative} changed");
+                    components::verified_loader(root, MENU)
+                        .with_context(|| format!("Installed file {relative} changed"))?;
+                }
             } else {
                 let runtime = ["efi/sbm/state/", "efi/sbm/handoff/", "efi/sbm/logs/"];
                 ensure!(
@@ -94,7 +176,8 @@ fn check_files(root: &Path, receipt: &Receipt, partial: bool) -> Result<()> {
                         || [REMOTE, WIFI, SSH_HOST_KEY]
                             .iter()
                             .any(|path| path.eq_ignore_ascii_case(&relative))
-                        || runtime.iter().any(|prefix| relative.starts_with(prefix)),
+                        || runtime.iter().any(|prefix| relative.starts_with(prefix))
+                        || component_file(&relative),
                     "Unknown file {relative} under EFI/sbm"
                 );
             }
@@ -376,6 +459,7 @@ fn update_order(order: &[String]) -> Result<()> {
 }
 
 pub(super) fn apply(disks: &[Disk], id: &str, bitlocker: bool, ack: bool) -> Result<Value> {
+    let _bootnext = runtime_lock("bootnext.lock")?;
     validated_id(id)?;
     let plan_path = Path::new(RUN).join(format!("install-maintenance-{id}.json"));
     let plan: Maintenance = serde_json::from_slice(&fs::read(&plan_path)?)?;

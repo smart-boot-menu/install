@@ -83,6 +83,7 @@ impl Filesystem {
                         .is_some_and(|(_, mount)| mount.starts_with("overlay "))),
             "Tool installation requires the Recovery Linux RAM overlay"
         );
+        progress("Installing filesystem tools");
         let offline = Path::new(USB).join("EFI/sbm/cache/storage-packages");
         let mut args = vec!["--initdb", "--no-scripts"];
         let local: Vec<PathBuf>;
@@ -336,6 +337,7 @@ pub(super) fn prepare(
         .checked_sub(64 * MIB)
         .context("Insufficient safety margin")?;
     filesystem.require_tools(download)?;
+    progress("Checking the filesystem");
     filesystem.preflight(&path, shrink_bytes)?;
     let id = random_uuid()?;
     let mut summary = vec![
@@ -404,6 +406,7 @@ pub(super) fn apply(disks: &[Disk], id: &str, ack: bool) -> Result<Value> {
     let (filesystem, path) = Filesystem::probe(disk, &plan.before)?;
     ensure!(filesystem == plan.filesystem, "Filesystem changed");
     filesystem.require_tools(false)?;
+    progress("Checking the filesystem");
     filesystem.preflight(&path, plan.shrink_bytes)?;
 
     let backup = Path::new(USB)
@@ -431,6 +434,7 @@ pub(super) fn apply(disks: &[Disk], id: &str, ack: bool) -> Result<Value> {
     fs::remove_file(file)?;
     let result = (|| -> Result<()> {
         check_idle(disk)?;
+        progress("Shrinking the filesystem");
         filesystem.shrink(&path, plan.shrink_bytes)?;
         sync_write(&backup.join("filesystem-shrunk"), b"")?;
         check_idle(disk)?;
@@ -448,6 +452,7 @@ pub(super) fn apply(disks: &[Disk], id: &str, ack: bool) -> Result<Value> {
             format!("--change-name={}:{}", p.number, p.name),
             disk.path.clone(),
         ];
+        progress("Updating the partition table");
         command(
             "sgdisk",
             &args.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -467,6 +472,7 @@ pub(super) fn apply(disks: &[Disk], id: &str, ack: bool) -> Result<Value> {
         sync_write(&backup.join("gpt-shortened"), b"")?;
         check_idle(disk)?;
         let new_path = partition_path(disk, &plan.after)?;
+        progress("Growing the filesystem to fit");
         filesystem.grow(&new_path, plan.after.size())?;
         sync_write(&backup.join("committed"), b"")?;
         Ok(())

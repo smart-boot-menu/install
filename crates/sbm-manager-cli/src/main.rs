@@ -17,6 +17,8 @@ use sbm_manager_cli::{disks, images};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+mod component;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "sbm-manager-cli",
@@ -31,6 +33,8 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Command {
+    /// Sign, deploy, and manage verified boot and recovery components.
+    Component(component::ComponentCli),
     /// List safe external physical removable USB drives eligible for flashing.
     ListDisks {
         /// Output machine-readable JSON array of DiskInfo objects.
@@ -148,6 +152,9 @@ enum Command {
         /// Default UEFI / Core UI theme (`dark`, `light`, `high-contrast-dark`, `high-contrast-light`).
         #[arg(long, default_value = "dark")]
         theme: String,
+        /// Opt-in color tint for the UEFI menu and Recovery Linux. Off keeps those UIs black and white.
+        #[arg(long)]
+        color_tint: bool,
         /// Storage cache policy (`usb-only` or `ram-only`).
         #[arg(long, default_value = "usb-only")]
         cache_policy: String,
@@ -187,6 +194,9 @@ enum Command {
         /// Disable OTA push endpoints while still enabling headless SSH remote access.
         #[arg(long)]
         no_ota: bool,
+        /// Public trust export from `component trust-export` for a development image.
+        #[arg(long, conflicts_with = "no_bundle")]
+        dev_trust_json: Option<String>,
         /// Skip writing `EFI/SBM/bundle.json` and hardware logos onto the ESP.
         #[arg(long)]
         no_bundle: bool,
@@ -322,7 +332,7 @@ enum RemoteCommand {
     Ssh {
         #[arg(long)]
         host: Option<String>,
-        #[arg(long, default_value = "root")]
+        #[arg(long, default_value = "sbm")]
         user: String,
         /// Print the command instead of executing `ssh` interactively.
         #[arg(long)]
@@ -431,6 +441,7 @@ fn main() -> ExitCode {
 fn run() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
+        Command::Component(args) => args.run(),
         Command::ListDisks { json } => {
             let list = disks::list_removable_disks()?;
             if json {
@@ -628,6 +639,7 @@ fn run() -> Result<()> {
             all_logos,
             logos_dir,
             theme,
+            color_tint,
             cache_policy,
             boot_mode,
             cloud_timeout,
@@ -642,6 +654,7 @@ fn run() -> Result<()> {
             remote_ssh_identity_file,
             no_ota,
             no_bundle,
+            dev_trust_json,
             error_report_dir,
             json_events,
             events_file,
@@ -687,6 +700,7 @@ fn run() -> Result<()> {
                     tools: final_tools,
                     logos,
                     default_theme: theme,
+                    color_tint,
                     cache_policy,
                     boot_mode,
                     cloud_timeout_seconds: cloud_timeout,
@@ -697,6 +711,10 @@ fn run() -> Result<()> {
                 })
             };
 
+            let dev_trust = dev_trust_json
+                .as_deref()
+                .map(|json| sbm_verify::parse_trust_keys(json.as_bytes(), sbm_types::KeyScope::Dev))
+                .transpose()?;
             let mut sink = EventSink::new(json_events, events_file.as_deref())?;
             let result = run_flash(
                 FlashOptions {
@@ -709,6 +727,7 @@ fn run() -> Result<()> {
                     verify_readback: !no_verify,
                     eject_after: !no_eject,
                     bundle: bundle_selection.clone(),
+                    dev_trust,
                     bundle_out_dir: None,
                 },
                 &mut sink,

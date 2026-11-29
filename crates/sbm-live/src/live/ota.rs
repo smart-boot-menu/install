@@ -1,5 +1,7 @@
 use super::*;
 use std::io::{Seek, SeekFrom};
+use std::os::fd::AsRawFd;
+use std::process::Stdio;
 
 use sbm_plan::release::{MediaCheck, verify_media};
 
@@ -108,6 +110,124 @@ fn next_boot(id: &str) -> Result<()> {
     Ok(())
 }
 
+fn read_root_metadata(
+    image: &File,
+    offset: u64,
+    name: &str,
+    cap: usize,
+) -> Result<Option<Vec<u8>>> {
+    let image = format!("/proc/{}/fd/{}", std::process::id(), image.as_raw_fd());
+    let mut reader = Command::new("unsquashfs")
+        .args([
+            "-processors",
+            "1",
+            "-offset",
+            &offset.to_string(),
+            "-cat",
+            &image,
+            name,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("Read incoming Recovery Linux trust metadata with unsquashfs")?;
+    let mut bytes = Vec::new();
+    let read = reader
+        .stdout
+        .take()
+        .context("Missing image metadata stream")?
+        .take(cap as u64 + 1)
+        .read_to_end(&mut bytes);
+    if read.is_err() || bytes.len() > cap {
+        let _ = reader.kill();
+    }
+    let status = reader.wait()?;
+    read?;
+    ensure!(
+        bytes.len() <= cap,
+        "Incoming Recovery Linux metadata exceeds its size limit"
+    );
+    Ok((status.success() && !bytes.is_empty()).then_some(bytes))
+}
+
+fn preservation_files(image: &File, root_offset: u64) -> Result<Vec<components::ComponentFile>> {
+    let esp = Path::new(USB);
+    let component_state = esp.join("EFI/sbm/components").try_exists()?
+        || esp.join(components::DEV_KEYS).try_exists()?;
+    let incoming = if component_state {
+        let release = read_root_metadata(
+            image,
+            root_offset,
+            components::RELEASE,
+            components::RELEASE_MAX,
+        )?
+        .context("Incoming Recovery Linux release metadata is missing")?;
+        let keys = read_root_metadata(
+            image,
+            root_offset,
+            components::RELEASE_KEYS,
+            sbm_protocol::TRUST_KEYS_MAX_BYTES,
+        )?;
+        components::Base::parse(&release, keys.as_deref())?
+    } else {
+        components::Base::parse(b"", None)?
+    };
+    let (mut files, _) = components::collect(
+        esp,
+        source_loader(esp),
+        Profile::Full,
+        true,
+        Some(&incoming),
+    )?;
+    for (path, cap) in [
+        (SSH_HOST_KEY, 16 * 1024),
+        (REMOTE, 256 * 1024),
+        (WIFI, 256 * 1024),
+    ] {
+        if let Some(bytes) = components::read_bounded(&esp.join(path), cap)? {
+            files.push(components::ComponentFile {
+                path: path.into(),
+                bytes,
+            });
+        }
+    }
+    Ok(files)
+}
+
+fn preserve_configs<T: fatfs::ReadWriteSeek>(
+    image_esp: &fatfs::FileSystem<T>,
+    files: &[components::ComponentFile],
+) -> Result<()> {
+    let stats = image_esp.stats()?;
+    let cluster = u64::from(stats.cluster_size());
+    let bytes = files
+        .iter()
+        .map(|file| (file.bytes.len() as u64).div_ceil(cluster) * cluster)
+        .sum::<u64>();
+    ensure!(
+        u64::from(stats.free_clusters()) * cluster >= bytes + 4 * MIB,
+        "insufficient_esp_space: the incoming OTA ESP cannot hold the verified carryover files"
+    );
+    let root = image_esp.root_dir();
+    root.rename(FALLBACK_MENU, &root, LOADER_FILE)?;
+    for file in files {
+        let mut path = file.path.split('/').peekable();
+        let mut dir = root.clone();
+        while let Some(part) = path.next() {
+            if path.peek().is_some() {
+                dir = dir.create_dir(part)?;
+            } else {
+                let mut output = dir.create_file(part)?;
+                output.truncate()?;
+                output.write_all(&file.bytes)?;
+                output.flush()?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn copy_extent(image: &File, source: &gpt::GptPartition, dest: &str) -> Result<()> {
     let mut input = image.try_clone()?;
     input.seek(SeekFrom::Start(source.offset()))?;
@@ -118,16 +238,10 @@ fn copy_extent(image: &File, source: &gpt::GptPartition, dest: &str) -> Result<(
         "Short OTA partition copy"
     );
     output.sync_all()?;
-    let mut input = image.try_clone()?;
-    input.seek(SeekFrom::Start(source.offset()))?;
-    let mut expected = Sha256::new();
-    io::copy(&mut input.take(source.size()), &mut expected)?;
-    let mut actual = Sha256::new();
-    ensure!(
-        io::copy(&mut File::open(dest)?.take(source.size()), &mut actual)? == source.size()
-            && actual.finalize() == expected.finalize(),
-        "OTA partition readback failed"
-    );
+    let expected = sbm_media::io::sha256_range(image, source.offset(), source.size())?;
+    let actual = sbm_media::io::sha256_range(&File::open(dest)?, 0, source.size())
+        .context("OTA partition readback failed")?;
+    ensure!(actual == expected, "OTA partition readback failed");
     Ok(())
 }
 
@@ -274,15 +388,15 @@ pub(super) fn stage(disks: &[Disk], image_path: &Path, sha256: &str) -> Result<V
     // Rename the verified loader in the temporary regular file before the
     // FAT partition is ever visible to firmware. A power cut cannot expose
     // an extra fallback loader to an older picker.
+    let preserved = preservation_files(&image, candidate_root.offset())?;
     let image_esp = fatfs::FileSystem::new(
         sbm_media::io::Slice::writable(&image, candidate_esp.offset(), candidate_esp.size()),
         fatfs::FsOptions::new().update_accessed_date(false),
     )?;
-    let root = image_esp.root_dir();
-    root.rename("EFI/BOOT/BOOTX64.EFI", &root, LOADER_FILE)?;
-    drop(root);
+    preserve_configs(&image_esp, &preserved)?;
     image_esp.unmount()?;
     image.sync_all()?;
+    let _bootnext = runtime_lock("bootnext.lock")?;
     let (table, expanded) = staging_table(usb)?;
     let original = boot_esp(usb, &table)?.clone();
     let source = fs::read_to_string(format!("{RUN}/root-source"))?;
@@ -354,12 +468,6 @@ pub(super) fn stage(disks: &[Disk], image_path: &Path, sha256: &str) -> Result<V
     };
     let bytes = serde_json::to_vec_pretty(&receipt)?;
     with_esp(&partition_path(usb, &receipt.esp)?, true, |root| {
-        for rel in [SSH_HOST_KEY, REMOTE, WIFI] {
-            let from = Path::new(USB).join(rel);
-            if from.try_exists()? {
-                sync_write(&root.join(rel), &fs::read(from)?)?;
-            }
-        }
         let mut policy: sbm_protocol::BootPolicy = serde_json::from_str(&verified.policy_json)?;
         policy.one_shot = Some(sbm_protocol::OneShotBoot {
             target_id: sbm_types::BootTargetId("sbm-core:slot-a".into()),
@@ -368,7 +476,7 @@ pub(super) fn stage(disks: &[Disk], image_path: &Path, sha256: &str) -> Result<V
             consumed: false,
         });
         let policy_path = root.join("EFI/sbm/policy.json");
-        let staged_policy = policy_path.with_extension("ota.tmp");
+        let staged_policy = root.join("EFI/sbm/policy.json.ota.tmp");
         sync_write(&staged_policy, &serde_json::to_vec(&policy)?)?;
         fs::rename(staged_policy, &policy_path)?;
         File::open(
@@ -396,6 +504,7 @@ pub(super) fn stage(disks: &[Disk], image_path: &Path, sha256: &str) -> Result<V
 }
 
 pub(super) fn flow(disks: &[Disk], operation: &str, sha256: &str) -> Result<Value> {
+    let _bootnext = runtime_lock("bootnext.lock")?;
     ensure!(
         sha256.len() == 64 && sha256.bytes().all(|b| b.is_ascii_hexdigit()),
         "Invalid image SHA-256"

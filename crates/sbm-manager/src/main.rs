@@ -87,6 +87,7 @@ enum Message {
     ToggleShowWifiPassphrase,
     ToggleWifiHidden(bool),
     ToggleRemoteProvision(bool),
+    ToggleDevKeyEnrollment(bool),
     RemoteHostnameChanged(String),
     ToggleRemoteOta(bool),
     EnsureHostSshKey,
@@ -117,6 +118,8 @@ enum Message {
     ToggleEject(bool),
     ToggleTheme,
     ToggleHighContrast,
+    ToggleTint,
+    ToggleBundleTint,
     RequestFlash,
     CancelConfirm,
     ConfirmFlash,
@@ -212,6 +215,7 @@ struct App {
     show_wifi_passphrase: bool,
     loading_wifi: bool,
     remote_enabled: bool,
+    enroll_dev_key: bool,
     remote_hostname: String,
     remote_ota_enabled: bool,
     host_ssh_keys: Option<HostSshKeyInfo>,
@@ -229,6 +233,7 @@ struct App {
     selected_tools: BTreeSet<String>,
     selected_logos: BTreeSet<String>,
     bundle_default_theme: String,
+    bundle_color_tint: bool,
     bundle_cache_policy: String,
     bundle_boot_mode: String,
     verify_readback: bool,
@@ -268,6 +273,7 @@ impl App {
             appearance: Appearance {
                 dark: saved.dark_mode,
                 high_contrast: saved.high_contrast,
+                tinted: saved.color_tint,
             },
             images: Vec::new(),
             selected_image: None,
@@ -283,6 +289,7 @@ impl App {
             show_wifi_passphrase: false,
             loading_wifi: false,
             remote_enabled: saved.remote_enabled,
+            enroll_dev_key: false,
             remote_hostname: saved.remote_hostname,
             remote_ota_enabled: saved.remote_ota_enabled,
             host_ssh_keys: None,
@@ -302,6 +309,7 @@ impl App {
             selected_tools: saved.selected_tools,
             selected_logos: saved.selected_logos,
             bundle_default_theme: saved.bundle_default_theme,
+            bundle_color_tint: saved.bundle_color_tint,
             bundle_cache_policy: saved.bundle_cache_policy,
             bundle_boot_mode: saved.bundle_boot_mode,
             verify_readback: saved.verify_readback,
@@ -392,6 +400,7 @@ impl App {
             tools: self.selected_tools.iter().cloned().collect(),
             logos: self.selected_logos.iter().cloned().collect(),
             default_theme: self.bundle_default_theme.clone(),
+            color_tint: self.bundle_color_tint,
             cache_policy: self.bundle_cache_policy.clone(),
             boot_mode: self.bundle_boot_mode.clone(),
             cloud_timeout_seconds: 10,
@@ -423,6 +432,7 @@ impl App {
             verify_readback: self.verify_readback,
             eject_after: self.eject_after,
             bundle: self.current_bundle_selection(),
+            enroll_dev_key: self.enroll_dev_key,
             error_report_dir: user_error_report_dir(),
         })
     }
@@ -500,6 +510,7 @@ impl App {
             schema_version: settings::SETTINGS_SCHEMA_VERSION,
             dark_mode: self.appearance.dark,
             high_contrast: self.appearance.high_contrast,
+            color_tint: self.appearance.tinted,
             selected_ui: self.selected_ui.clone(),
             custom_ui_efi: self.custom_ui_efi.clone(),
             wifi_enabled: self.wifi_enabled,
@@ -513,6 +524,7 @@ impl App {
             selected_tools: self.selected_tools.clone(),
             selected_logos: self.selected_logos.clone(),
             bundle_default_theme: self.bundle_default_theme.clone(),
+            bundle_color_tint: self.bundle_color_tint,
             bundle_cache_policy: self.bundle_cache_policy.clone(),
             bundle_boot_mode: self.bundle_boot_mode.clone(),
             verify_readback: self.verify_readback,
@@ -810,6 +822,11 @@ impl App {
                 self.sync_preview_editors();
                 Task::none()
             }
+            Message::ToggleDevKeyEnrollment(v) => {
+                self.enroll_dev_key = v;
+                self.sync_preview_editors();
+                Task::none()
+            }
             Message::RemoteHostnameChanged(v) => {
                 self.remote_hostname = v;
                 self.sync_preview_editors();
@@ -1066,6 +1083,17 @@ impl App {
             }
             Message::ToggleHighContrast => {
                 self.appearance.high_contrast = !self.appearance.high_contrast;
+                Task::none()
+            }
+            Message::ToggleTint => {
+                self.appearance.tinted = !self.appearance.tinted;
+                Task::none()
+            }
+            Message::ToggleBundleTint => {
+                if !matches!(self.workflow, WorkflowState::Flashing { .. }) {
+                    self.bundle_color_tint = !self.bundle_color_tint;
+                    self.sync_preview_editors();
+                }
                 Task::none()
             }
             Message::RequestFlash => {
@@ -1329,6 +1357,12 @@ impl App {
                 button(role_text("HC", TextRole::Caption))
                     .on_press(Message::ToggleHighContrast)
                     .style(button::secondary),
+                button(role_text(
+                    if self.appearance.tinted { "Mono" } else { "Color" },
+                    TextRole::Caption
+                ))
+                .on_press(Message::ToggleTint)
+                .style(button::secondary),
                 button(role_text(
                     if self.loading_disks || self.loading_images || self.loading_catalog {
                         "Scanning..."
@@ -1888,6 +1922,9 @@ impl App {
                 .spacing(8)
                 .align_y(Alignment::Center),
                 role_text(ssh_summary, TextRole::Technical).color(muted),
+                checkbox(self.enroll_dev_key)
+                    .label("Enroll default developer signing key on this development USB")
+                    .on_toggle_maybe((!busy).then_some(Message::ToggleDevKeyEnrollment)),
             ]
             .spacing(8),
         )
@@ -1937,6 +1974,17 @@ impl App {
                 column![
                     role_text("Default Boot Theme", TextRole::Subheading),
                     theme_row,
+                    button(role_text(
+                        if self.bundle_color_tint {
+                            "Color tint on"
+                        } else {
+                            "Color tint off"
+                        },
+                        TextRole::Caption
+                    ))
+                    .padding([6, 12])
+                    .style(self.appearance.selectable_card_button(self.bundle_color_tint))
+                    .on_press_maybe((!busy).then_some(Message::ToggleBundleTint)),
                 ]
                 .spacing(6),
                 Space::new().width(24),
@@ -2016,7 +2064,7 @@ impl App {
                     .as_ref()
                     .and_then(|k| k.recommended_identity_file.as_deref())
             });
-        let ssh_cmd = build_ssh_command(self.ota_host.trim(), "root", ssh_identity);
+        let ssh_cmd = build_ssh_command(self.ota_host.trim(), "sbm", ssh_identity);
 
         let target_card = container(
             column![

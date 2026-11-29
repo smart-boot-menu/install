@@ -25,6 +25,7 @@ pub struct ManagerSettings {
     pub schema_version: u32,
     pub dark_mode: bool,
     pub high_contrast: bool,
+    pub color_tint: bool,
     pub selected_ui: String,
     pub custom_ui_efi: Option<PathBuf>,
     pub wifi_enabled: bool,
@@ -38,6 +39,7 @@ pub struct ManagerSettings {
     pub selected_tools: BTreeSet<String>,
     pub selected_logos: BTreeSet<String>,
     pub bundle_default_theme: String,
+    pub bundle_color_tint: bool,
     pub bundle_cache_policy: String,
     pub bundle_boot_mode: String,
     pub verify_readback: bool,
@@ -55,6 +57,7 @@ impl ManagerSettings {
             schema_version: SETTINGS_SCHEMA_VERSION,
             dark_mode: true,
             high_contrast: false,
+            color_tint: false,
             selected_ui: bundle.ui,
             custom_ui_efi: None,
             wifi_enabled: false,
@@ -68,6 +71,7 @@ impl ManagerSettings {
             selected_tools: bundle.tools.into_iter().collect(),
             selected_logos: BTreeSet::new(),
             bundle_default_theme: bundle.default_theme,
+            bundle_color_tint: bundle.color_tint,
             bundle_cache_policy: bundle.cache_policy,
             bundle_boot_mode: bundle.boot_mode,
             verify_readback: true,
@@ -149,6 +153,7 @@ pub fn load_from_json(raw: &str, defaults: ManagerSettings) -> LoadedSettings {
         defaults.high_contrast,
         &mut reset_fields,
     );
+    let color_tint = field(&map, "color_tint", defaults.color_tint, &mut reset_fields);
     let selected_ui = validated_string(
         &map,
         "selected_ui",
@@ -220,7 +225,18 @@ pub fn load_from_json(raw: &str, defaults: ManagerSettings) -> LoadedSettings {
         &map,
         "bundle_default_theme",
         defaults.bundle_default_theme,
-        |s| matches!(s, "dark" | "light" | "auto"),
+        |s| {
+            matches!(
+                s,
+                "dark" | "light" | "high-contrast-dark" | "high-contrast-light" | "auto"
+            )
+        },
+        &mut reset_fields,
+    );
+    let bundle_color_tint = field(
+        &map,
+        "bundle_color_tint",
+        defaults.bundle_color_tint,
         &mut reset_fields,
     );
     let bundle_cache_policy = validated_string(
@@ -276,6 +292,7 @@ pub fn load_from_json(raw: &str, defaults: ManagerSettings) -> LoadedSettings {
             schema_version: SETTINGS_SCHEMA_VERSION,
             dark_mode,
             high_contrast,
+            color_tint,
             selected_ui,
             custom_ui_efi,
             wifi_enabled,
@@ -289,6 +306,7 @@ pub fn load_from_json(raw: &str, defaults: ManagerSettings) -> LoadedSettings {
             selected_tools,
             selected_logos,
             bundle_default_theme,
+            bundle_color_tint,
             bundle_cache_policy,
             bundle_boot_mode,
             verify_readback,
