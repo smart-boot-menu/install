@@ -1,0 +1,22 @@
+[package]
+name = "sbm-manager"
+description = "Native Rust/Iced desktop UI for SBM Manager — actuates sbm-manager-cli for verified USB flashing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "sbm-manager"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+iced.workspace = true
+sbm-manager-cli.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

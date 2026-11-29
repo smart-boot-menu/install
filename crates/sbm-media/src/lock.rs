@@ -211,12 +211,20 @@ pub(crate) fn is_hex(s: &str, len: usize) -> bool {
 }
 
 pub(crate) fn is_semver_like(s: &str) -> bool {
-    let core = s.split(['-', '+']).next().unwrap_or("");
+    // Accepts both `g-ai/versioning` (`YY.MM.DD#N`, `YY.MM.DD-LTS`) and SemVer (`X.Y.Z`).
+    let core = s.split(['#', '-', '+']).next().unwrap_or("");
     let parts: Vec<&str> = core.split('.').collect();
-    parts.len() == 3
-        && parts
+    if parts.len() != 3
+        || !parts
             .iter()
             .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    if let Some((_, ordinal)) = s.split_once('#') {
+        return !ordinal.is_empty() && ordinal.bytes().all(|b| b.is_ascii_digit());
+    }
+    true
 }
 
 fn validate_optional_pinned_file(

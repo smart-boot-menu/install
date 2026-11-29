@@ -4,8 +4,11 @@ members = [
     "crates/sbm-media",
     "crates/sbm-plan",
     "crates/sbm-exec",
+    "crates/sbm-live",
     "crates/sbm-release",
     "crates/sbm-install",
+    "crates/sbm-manager-cli",
+    "crates/sbm-manager",
 ]
 
 [workspace.package]
@@ -26,6 +29,7 @@ clap = { version = "4.5", features = ["derive"] }
 crc32fast = "1.4"
 fatfs = { version = "0.3.6", default-features = false, features = ["std", "alloc"] }
 hex = "0.4"
+iced = { version = "0.14", features = ["tokio"] }
 jiff = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -42,6 +46,7 @@ sbm-media = { path = "crates/sbm-media" }
 sbm-plan = { path = "crates/sbm-plan" }
 sbm-exec = { path = "crates/sbm-exec" }
 sbm-release = { path = "crates/sbm-release" }
+sbm-manager-cli = { path = "crates/sbm-manager-cli" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
